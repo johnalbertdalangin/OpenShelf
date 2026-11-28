@@ -12,8 +12,9 @@ android {
         applicationId = "openshelf.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 4
+        versionName = "1.3"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
         release {
@@ -29,7 +30,16 @@ android {
 }
 
 dependencies {
+    implementation(project(":backend"))
+    implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    implementation("com.google.android.gms:play-services-nearby:19.3.0")
     val composeBom = platform("androidx.compose:compose-bom:2024.09.00")
+    androidTestImplementation(composeBom)
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.animation:animation")
