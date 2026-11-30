@@ -29,11 +29,66 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
+    private val authPrefs by lazy { getSharedPreferences("access", MODE_PRIVATE) }
+    private var locked by mutableStateOf(false)
+    var lockEnabled by mutableStateOf(false)
+        private set
+    private var changing = false
+    private var prompting = false
+    private val credential = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) {
+        prompting = false
+        if (it.resultCode == RESULT_OK) {
+            if (changing) {
+                lockEnabled = !lockEnabled
+                protectRecents()
+                authPrefs.edit().putBoolean("enabled",lockEnabled).apply()
+            }
+            locked = false
+        }
+        changing = false
+    }
+    private fun protectRecents() {
+        val flag = android.view.WindowManager.LayoutParams.FLAG_SECURE
+        if (lockEnabled) window.addFlags(flag) else window.clearFlags(flag)
+    }
+    fun authenticate(change: Boolean) {
+        if (prompting) return
+        val manager = getSystemService(android.app.KeyguardManager::class.java)
+        val challenge = manager?.createConfirmDeviceCredentialIntent("OpenShelf","Confirm your device credential")
+        if (challenge == null) {
+            android.widget.Toast.makeText(this,"Set up an Android screen lock in Settings first.",android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        changing = change
+        prompting = true
+        credential.launch(challenge)
+    }
+    override fun onStop() {
+        super.onStop()
+        if (lockEnabled && !prompting) locked = true
+    }
+    private var incoming by mutableStateOf<String?>(null)
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        incoming = intent.dataString
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lockEnabled = authPrefs.getBoolean("enabled",false)
+        protectRecents()
+        locked = lockEnabled
+        incoming = intent.dataString
         enableEdgeToEdge()
         val motionEnabled = systemAnimationsEnabled(this)
         setContent {
+            if (locked) {
+                Box(Modifier.fillMaxSize(),contentAlignment = Alignment.Center) {
+                    androidx.compose.material3.Button(onClick = { authenticate(false) }) { Text("Unlock OpenShelf") }
+                }
+                return@setContent
+            }
             var showWordmark by remember { mutableStateOf(true) }
             LaunchedEffect(Unit) {
                 delay(450)
@@ -64,7 +119,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 } else {
-                    OpenShelfApp()
+                    OpenShelfApp(incoming) { incoming = null; intent.data = null }
                 }
             }
         }
