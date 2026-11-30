@@ -1,0 +1,13 @@
+PRAGMA foreign_keys=ON;
+BEGIN;
+CREATE TABLE downloads (`key` TEXT NOT NULL PRIMARY KEY, systemId INTEGER NOT NULL,title TEXT NOT NULL,format TEXT NOT NULL,path TEXT NOT NULL,status TEXT NOT NULL,receivedBytes INTEGER NOT NULL,totalBytes INTEGER,error TEXT);
+CREATE TABLE progress (bookKey TEXT NOT NULL PRIMARY KEY, locator TEXT NOT NULL);
+CREATE TABLE bookmarks (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, bookKey TEXT NOT NULL,locator TEXT NOT NULL,label TEXT NOT NULL);
+CREATE INDEX index_bookmarks_bookKey ON bookmarks(bookKey);
+CREATE UNIQUE INDEX index_bookmarks_bookKey_locator ON bookmarks(bookKey,locator);
+CREATE TABLE collections (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '');
+CREATE TABLE collection_items (collectionId INTEGER NOT NULL,source TEXT NOT NULL,editionId TEXT NOT NULL,format TEXT,PRIMARY KEY(collectionId,source,editionId),FOREIGN KEY(collectionId) REFERENCES collections(id) ON DELETE CASCADE);
+CREATE TABLE search_cache (`key` TEXT NOT NULL PRIMARY KEY,payload TEXT NOT NULL,savedAt INTEGER NOT NULL);
+CREATE TABLE offers (`key` TEXT NOT NULL PRIMARY KEY,payload TEXT NOT NULL);
+PRAGMA user_version=2;
+COMMIT;
