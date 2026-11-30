@@ -44,6 +44,42 @@ class ReaderAndLayoutTest {
         }
     }
 
+    @Test fun libraryCardsHaveConsistentGapsAndCompactActions() {
+        val entries = (1..2).map { localOffers[0].copy(editionId = "layout-gap-$it", title = "Library sample $it", author = "Sample author") }
+        render { s ->
+            remember { s.downloadedBooks.addAll(entries.map { it.displayBook() }) }
+            LibraryScreen(s)
+        }
+        val first = ui.onNodeWithTag("library-card-${entries[0].key}", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val second = ui.onNodeWithTag("library-card-${entries[1].key}", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue(second.top - first.bottom >= 11.dp)
+        assertEquals(first.left, second.left)
+        assertEquals(first.right, second.right)
+        assertTrue(first.left >= 12.dp)
+        ui.onNodeWithText("Delete from library").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Book options for ${entries[0].title}").performClick()
+        ui.onNodeWithText("Delete from library").performClick()
+        ui.onNodeWithText("Delete from library?").assertIsDisplayed()
+        ui.onNodeWithText("Cancel").performClick()
+        ui.onNodeWithText("Delete from library?").assertDoesNotExist()
+    }
+
+    @Test fun libraryLongTitleAndPreviewAtLargeText() = withBook("epub", speechBook = true) { book, _ ->
+        val longTitle = book.copy(title = "A very long book title with multiple words and a subtitle for a narrow screen")
+        render(true) { s ->
+            remember { s.downloadedBooks.add(longTitle.displayBook()) }
+            LibraryScreen(s)
+        }
+        val excerpt = ui.onNodeWithTag("library-excerpt-${book.key}", useUnmergedTree = true)
+        ui.waitUntil(30000) { ui.onAllNodesWithTag("library-excerpt-${book.key}", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        val card = ui.onNodeWithTag("library-card-${book.key}", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val preview = excerpt.getUnclippedBoundsInRoot()
+        assertTrue(preview.left >= card.left + 11.dp)
+        assertTrue(preview.right <= card.right - 11.dp)
+        assertTrue(preview.bottom - preview.top <= 65.dp)
+        ui.onNodeWithContentDescription("Book options for ${longTitle.title}").assertExists()
+    }
+
     @Test fun catalogScrollAndDoneAtNarrowWidth() {
         val entries = (1..70).map { localOffers[0].copy(editionId = "qa$it", title = "Test volume $it") }
         render(true) { s ->
@@ -52,30 +88,75 @@ class ReaderAndLayoutTest {
                 s.collections.add(ShelfCollection(1, "Reading list", "", mutableStateListOf()))
                 s.activeCollectionId = 1
             }
-            EditColScreen(s)
+            AddCollectionBooksScreen(s)
         }
-        ui.onNodeWithText("Done").assertIsDisplayed()
-        ui.onNode(hasScrollAction()).performScrollToKey("catalog-${entries.last().key}")
+        ui.onNodeWithText("Catalog").performClick()
+        ui.onNodeWithText("Add selected books (0)").assertIsDisplayed()
+        ui.onNode(hasScrollAction() and hasScrollToIndexAction()).performScrollToKey("catalog-${entries.last().key}")
         ui.onNodeWithText("Test volume 70").assertIsDisplayed()
-        ui.onNodeWithText("Done").assertIsDisplayed()
+        ui.onNodeWithText("Add selected books (0)").assertIsDisplayed()
     }
 
-    @Test fun historyOnlyAppearsForFocusedEmptyInputAndMicHasItsOwnSpace() {
+    @Test fun historyIsEditableAndMicHasItsOwnSpace() {
         val term = "history-regression-check"
-        runBlocking { data.backend.library.cache(CachedSearch("TITLE_OR_AUTHOR:$term", "[]", System.currentTimeMillis())) }
+        data.history.initialize(emptyList())
+        data.history.add("TITLE_OR_AUTHOR:$term")
+        try {
+            render(true) { s -> SearchScreen(s) }
+            ui.onNodeWithText(term).assertExists()
+            val input = ui.onNode(hasSetTextAction())
+            val mic = ui.onNodeWithContentDescription("Voice search")
+            assertTrue(mic.getUnclippedBoundsInRoot().let { it.right - it.left >= 48.dp })
+            assertTrue(input.getUnclippedBoundsInRoot().right <= mic.getUnclippedBoundsInRoot().left)
+            ui.onNodeWithContentDescription("Options for $term").performClick()
+            ui.onNodeWithText("Edit").performClick()
+            ui.onNode(hasSetTextAction() and hasText(term)).performTextReplacement("Edited query")
+            ui.onNodeWithText("Save").performClick()
+            ui.onNodeWithText("Edited query").assertExists()
+            ui.onNodeWithContentDescription("Options for Edited query").performClick()
+            ui.onNodeWithText("Remove").performClick()
+            ui.onNodeWithText("Edited query").assertDoesNotExist()
+            input.performTextInput("Dracula")
+            input.performImeAction()
+            ui.onNode(hasScrollAction() and hasScrollToIndexAction()).performScrollToKey("gutendex:345:epub")
+            ui.onNodeWithText("Bram Stoker").assertExists()
+        } finally {
+            data.history.remove("TITLE_OR_AUTHOR:$term")
+            data.history.remove("TITLE_OR_AUTHOR:Edited query")
+        }
+    }
+
+    @Test fun longSearchKeepsClearAndVoiceControlsVisible() {
         render(true) { s -> SearchScreen(s) }
-        ui.onNodeWithText(term).assertDoesNotExist()
+        ui.onNodeWithContentDescription("Clear search").assertDoesNotExist()
+        ui.onNodeWithText("Search by").assertExists()
+        ui.onNodeWithText("Format").assertExists()
         val input = ui.onNode(hasSetTextAction())
+        input.performTextInput("A very long title that should never push the microphone or clear button away")
+        val clear = ui.onNodeWithContentDescription("Clear search")
         val mic = ui.onNodeWithContentDescription("Voice search")
-        assertTrue(mic.getUnclippedBoundsInRoot().let { it.right - it.left >= 48.dp })
-        assertTrue(input.getUnclippedBoundsInRoot().right <= mic.getUnclippedBoundsInRoot().left)
-        input.performClick()
-        ui.waitUntil(30000) { ui.onAllNodesWithText(term).fetchSemanticsNodes().isNotEmpty() }
-        input.performTextInput("Dracula")
-        ui.onNodeWithText(term).assertDoesNotExist()
-        input.performImeAction()
-        ui.onNode(hasScrollAction() and hasScrollToIndexAction()).performScrollToKey("gutendex:345:epub")
-        ui.onNodeWithText("Bram Stoker").assertExists()
+        val cb = clear.getUnclippedBoundsInRoot()
+        val mb = mic.getUnclippedBoundsInRoot()
+        assertTrue(cb.right - cb.left >= 48.dp && cb.bottom - cb.top >= 48.dp)
+        assertTrue(mb.right - mb.left >= 48.dp && mb.bottom - mb.top >= 48.dp)
+        assertTrue(input.getUnclippedBoundsInRoot().right <= cb.left)
+        assertTrue(cb.right <= mb.left)
+        clear.performClick()
+        clear.assertDoesNotExist()
+    }
+
+    @Test fun subjectBrowseHasItsOwnFormatFilter() {
+        render { s ->
+            remember { s.filter = "PDF"; s.browseSubject("Mystery") }
+            BrowseScreen(s)
+        }
+        ui.onNodeWithText("Mystery").assertExists()
+        ui.onNodeWithText("Format").assertExists()
+        ui.onNodeWithText("Search by").assertDoesNotExist()
+        ui.onNode(hasSetTextAction()).assertDoesNotExist()
+        ui.runOnIdle { assertEquals("All", state.browseFilter); assertEquals("PDF", state.filter) }
+        ui.onNodeWithText("EPUB").performClick()
+        ui.runOnIdle { assertEquals("EPUB", state.browseFilter); assertEquals("PDF", state.filter) }
     }
 
     @Test fun settingsLastActionReachableAtLargeText() {
@@ -128,7 +209,13 @@ class ReaderAndLayoutTest {
         val (book, staged) = sample(format, speechBook)
         val backend = data.backend
         try {
-            runBlocking { backend.rememberBooks(listOf(book)); backend.receive(book, staged); data.refresh() }
+            runBlocking {
+                backend.rememberBooks(listOf(book))
+                // Local test fixture only: do not route fabricated metadata through production Nearby validation.
+                backend.library.saveDownload(DownloadRecord(book.key, -1L, book.title, book.format,
+                    staged.absolutePath, "ready", staged.length(), staged.length()))
+                data.refresh()
+            }
             val record = data.records.single { it.key == book.key }
             assertEquals("ready", record.status)
             check(book, record)
@@ -180,6 +267,28 @@ class ReaderAndLayoutTest {
         }
     }
 
+    @Test fun bookmarkQuickSaveAndJump() = withBook("epub") { book, _ ->
+        try {
+            render { s ->
+                remember { s.sel = book.displayBook(); s.readerControlsExpanded = false }
+                ReaderScreen(s)
+            }
+            ui.waitUntil(30000) { ui.onAllNodes(hasContentDescription("Save bookmark") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithContentDescription("Save bookmark").performClick()
+            ui.waitUntil(30000) { ui.onAllNodesWithContentDescription("Remove bookmark").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals("Chapter 1", runBlocking { data.backend.library.bookmarks(book.key).single().label })
+            ui.onNodeWithContentDescription("Next page").performClick()
+            ui.onNodeWithContentDescription("Bookmarks (1)").performClick()
+            ui.onNodeWithText("Chapter 1", substring = false).performClick()
+            ui.waitUntil(30000) { ui.onAllNodesWithText("Chapter 1 of 2").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithContentDescription("Remove bookmark").performClick()
+            ui.waitUntil(30000) { ui.onAllNodesWithContentDescription("Save bookmark").fetchSemanticsNodes().isNotEmpty() }
+            assertTrue(runBlocking { data.backend.library.bookmarks(book.key).isEmpty() })
+        } finally {
+            runBlocking { data.backend.library.bookmarks(book.key).forEach { data.backend.library.deleteBookmark(it.id) } }
+        }
+    }
+
     private fun web(view: View): WebView? {
         if (view is WebView) return view
         if (view is ViewGroup) for (i in 0 until view.childCount) web(view.getChildAt(i))?.let { return it }
@@ -198,6 +307,6 @@ class ReaderAndLayoutTest {
         ui.runOnIdle { state.size = 28 }
         ui.waitUntil(15000) { zoom() > old }
         ui.onNodeWithContentDescription("Next page").performClick()
-        ui.onNodeWithText("Page 2 of 2").assertExists()
+        ui.onNodeWithText("Chapter 2 of 2").assertExists()
     }
 }

@@ -22,7 +22,9 @@ import org.json.JSONObject
 data class SearchResult(
     val books: List<BookOffer>,
     val failedSources: List<String>,
-    val cachedAt: Long? = null
+    val cachedAt: Long? = null,
+    val discoveries: List<BookDiscovery> = emptyList(),
+    val archiveHasMore: Boolean = false
 )
 
 class OpenShelfBackend(
@@ -31,6 +33,7 @@ class OpenShelfBackend(
     private val approvedHosts: Set<String>
 ) {
     private val app = context.applicationContext
+    private val gutenbergIndex = GutenbergIndex(app)
     private val database = Room.databaseBuilder(app, LibraryDatabase::class.java, "openshelf.db")
         .addMigrations(object : androidx.room.migration.Migration(1, 2) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
@@ -46,19 +49,93 @@ class OpenShelfBackend(
     private val lock = Mutex()
 
     suspend fun rememberBooks(books: List<BookOffer>) {
-        library.storeOffers(books.filter(::eligible).map { StoredOffer(it.key, encode(listOf(it))) })
+        library.storeOffers(books.filter(::catalogEntry).map { StoredOffer(it.key, encode(listOf(it))) })
     }
-    suspend fun knownBooks() = library.offers().flatMap { decode(it.payload) }
+    suspend fun knownBooks() = library.offers().flatMap { decode(it.payload, includeLegacy = true) }
+
+    suspend fun archivePage(query: String, mode: SearchMode, number: Int): Pair<List<BookOffer>, Boolean> {
+        val result = catalogs.filterIsInstance<ArchiveCatalog>().single().page(query, mode, number)
+        val approved = result.first.filter(::catalogEntry)
+        rememberBooks(approved)
+        return approved to result.second
+    }
 
     suspend fun resolve(reference: BookReference): List<BookOffer> {
         val catalog = catalogs.firstOrNull { it.name == reference.source }
         val books = when (catalog) {
+            is GoogleBooksCatalog -> catalog.resolve(reference.editionId)
             is ArchiveCatalog -> catalog.resolve(reference.editionId)
-            is GutendexCatalog -> catalog.resolve(reference.editionId)
+            is GutendexCatalog -> try {
+                catalog.resolve(reference.editionId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                gutenbergIndex.resolve(reference.editionId).ifEmpty { throw e }
+            }
+            is ReviewedCatalog -> catalog.edition(reference.editionId)
             else -> emptyList()
-        }.filter(::eligible)
+        }.filter(::catalogEntry)
         rememberBooks(books)
         return books
+    }
+
+    private suspend fun freshOffer(reference: BookReference, format: String): BookOffer? {
+        val catalog = catalogs.firstOrNull { it.name == reference.source }
+        val candidates = when (catalog) {
+            is GoogleBooksCatalog -> catalog.resolve(reference.editionId)
+            is ArchiveCatalog -> catalog.resolve(reference.editionId)
+            is ReviewedCatalog -> catalog.edition(reference.editionId)
+            else -> emptyList()
+        }
+        val candidate = candidates.firstOrNull { it.source == reference.source && it.editionId == reference.editionId && it.format == format }
+        if (candidate != null) rememberBooks(listOf(candidate))
+        return candidate
+    }
+
+    suspend fun resolveShare(reference: BookReference, format: String): BookOffer = withContext(Dispatchers.IO) {
+        val fresh = freshOffer(reference, format)
+        require(fresh != null && fresh.canShare && eligible(fresh)) { "Rights not verified for sharing this edition." }
+        fresh
+    }
+
+    private fun sha256(input: java.io.InputStream, limit: Long): ByteArray {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(65536)
+        var size = 0L
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            size += n
+            require(size <= limit) { "File exceeds the sharing limit." }
+            digest.update(buffer, 0, n)
+        }
+        return digest.digest()
+    }
+
+    private fun matchesSharingSource(file: File, book: BookOffer): Boolean {
+        if (!book.canShare || !supportedFile(file, book.format)) return false
+        if (book.source == "archive") return book.sourceSha1 != null && matchesSource(file, book)
+        // The publisher provides no checksum. Compare with the exact approved PDF independently on both phones.
+        val limit = 64L * 1024 * 1024
+        if (file.length() !in 1..limit) return false
+        val local = file.inputStream().use { sha256(it, limit) }
+        val connection = java.net.URL(book.url).openConnection() as javax.net.ssl.HttpsURLConnection
+        connection.instanceFollowRedirects = false
+        connection.connectTimeout = 15000
+        connection.readTimeout = 30000
+        return try {
+            if (connection.responseCode != 200) false
+            else connection.inputStream.use { java.security.MessageDigest.isEqual(local, sha256(it, limit)) }
+        } finally { connection.disconnect() }
+    }
+
+    suspend fun verifySend(book: BookOffer, record: DownloadRecord): BookOffer = withContext(Dispatchers.IO) {
+        require(record.key == book.key && record.status == "ready") { "Book not ready for sharing." }
+        val stored = library.download(book.key)
+        require(stored != null && stored == record) { "Saved book has changed. Refresh and retry." }
+        val fresh = resolveShare(BookReference(book.source, book.editionId), book.format)
+        require(fresh.url == book.url && matchesSharingSource(File(record.path), fresh)) { "File or redistribution rights could not be verified." }
+        fresh
     }
 
     private fun matchesSource(file: File, book: BookOffer): Boolean {
@@ -76,63 +153,117 @@ class OpenShelfBackend(
     }
 
     suspend fun receive(book: BookOffer, staged: File) = withContext(Dispatchers.IO) {
+        val fresh = resolveShare(BookReference(book.source, book.editionId), book.format)
+        require(fresh.url == book.url && matchesSharingSource(staged, fresh)) { "Incoming file or redistribution rights could not be verified." }
         lock.withLock {
-            require(book.redistributable && eligible(book) && supportedFile(staged, book.format) && matchesSource(staged,book))
             val previous = library.download(book.key)?.let { reconcile(it) }
             if (previous?.status == "ready") return@withLock
             check(previous == null || previous.status == "failed") { "This book already has a download." }
             val dest = File(app.filesDir, "${UUID.randomUUID()}.${book.format}")
             check(staged.renameTo(dest))
             try {
-                library.saveDownload(DownloadRecord(book.key, -1L, book.title, book.format,
+                library.saveDownload(DownloadRecord(fresh.key, -1L, fresh.title, fresh.format,
                     dest.absolutePath, "ready", dest.length(), dest.length()))
             } catch (e: Exception) { dest.delete(); throw e }
         }
     }
 
-    suspend fun search(query: String, mode: SearchMode, onBooks: (List<BookOffer>) -> Unit = {}): SearchResult = coroutineScope {
+    private data class SourceResult(val books: List<BookOffer>, val discoveries: List<BookDiscovery> = emptyList(), val more: Boolean = false)
+    private data class SourceCache(val result: SourceResult, val saved: Long)
+    private val sourceGates = catalogs.associate { it.name to Mutex() }
+    private val sourceCaches = catalogs.associate { it.name to object : LinkedHashMap<String, SourceCache>(32, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SourceCache>?) = size > 30
+    } }
+    @Volatile private var googleRevision = 0
+    fun googleCredentialsChanged() { googleRevision++ }
+
+    suspend fun search(query: String, mode: SearchMode, force: Boolean = false, onDiscoveries: (List<BookDiscovery>) -> Unit = {}, onBooks: (List<BookOffer>) -> Unit = {}): SearchResult = coroutineScope {
         val term = query.trim()
         require(term.length in 1..150) { "Enter a search between 1 and 150 characters." }
-        val cacheKey = "${mode.name}:${term.lowercase()}"
+        val cacheKey = "catalog3:${mode.name}:${term.lowercase(java.util.Locale.ROOT)}"
         val cached = library.cachedSearch(cacheKey)
         val previous = cached?.let { decode(it.payload) }.orEmpty()
         if (previous.isNotEmpty()) onBooks(previous)
+        // Bundled matches do not depend on Gutendex or network latency.
+        val indexed = if (catalogs.any { it is GutendexCatalog }) try {
+            gutenbergIndex.search(term, mode).filter(::catalogEntry)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { emptyList() } else emptyList()
+        if (indexed.isNotEmpty()) { rememberBooks(indexed); onBooks(indexed) }
         val responses = catalogs.map { source ->
             async {
-                try {
-                    val found = source.search(term, mode).filter(::eligible)
-                    rememberBooks(found)
-                    onBooks(found)
-                    source.name to found
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    source.name to null
+                var failure: String? = null
+                val result = try {
+                    sourceGates.getValue(source.name).withLock {
+                        val key = if (source is GoogleBooksCatalog) "$cacheKey:$googleRevision" else cacheKey
+                        val cache = sourceCaches.getValue(source.name)
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val hit = cache[key]
+                        if (!force && hit != null && now - hit.saved < 300_000L) hit.result
+                        else {
+                            val fresh = when (source) {
+                                is GoogleBooksCatalog -> source.searchAll(term, mode).let { SourceResult(it.offers, it.discoveries) }
+                                is ArchiveCatalog -> source.page(term, mode, 1).let { SourceResult(it.first, more = it.second) }
+                                else -> SourceResult(source.search(term, mode))
+                            }
+                            cache[key] = SourceCache(fresh, android.os.SystemClock.elapsedRealtime())
+                            fresh
+                        }
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    failure = catalogFailure(source.name, e)
+                    if (source is GutendexCatalog && indexed.isNotEmpty()) failure += " · showing Gutendex offline catalog matches"
+                    SourceResult(emptyList())
                 }
+                val found = result.books.filter(::catalogEntry)
+                rememberBooks(found)
+                onBooks(found)
+                if (result.discoveries.isNotEmpty()) onDiscoveries(result.discoveries)
+                failure to result.copy(books = found)
             }
         }.awaitAll()
-        val failures = responses.filter { it.second == null }.map { it.first }
-        val books = responses.flatMap { it.second.orEmpty() }.distinctBy(BookOffer::key)
+        val failures = responses.mapNotNull { it.first }
+        val books = (responses.flatMap { it.second.books } + indexed).distinctBy(BookOffer::key)
         val result = if (failures.isEmpty()) books else (books + previous).distinctBy(BookOffer::key)
         if (failures.isEmpty() || books.isNotEmpty()) {
             library.cache(CachedSearch(cacheKey, encode(result), System.currentTimeMillis()))
             library.pruneSearches()
         }
         val reused = failures.isNotEmpty() && previous.any { old -> books.none { it.key == old.key } }
-        SearchResult(result, failures, if (reused) cached?.savedAt else null)
+        SearchResult(result, failures, if (reused) cached?.savedAt else null,
+            responses.flatMap { it.second.discoveries }, responses.any { it.second.more })
     }
 
+    fun storageSpace(): Long? = try {
+        app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { directory ->
+            if (directory.isDirectory || directory.mkdirs()) directory.usableSpace else null
+        }
+    } catch (_: Exception) { null }
+
     suspend fun enqueue(book: BookOffer, wifiOnly: Boolean, retry: Boolean = false): DownloadRecord = withContext(Dispatchers.IO) {
+        require(catalogEntry(book)) { "Invalid catalog entry." }
+        val fresh = freshOffer(BookReference(book.source, book.editionId), book.format)
+        require(fresh != null && eligible(fresh)) {
+            if (book.source == "archive") "Source does not expose an accessible ${book.format.uppercase()} file. Download unavailable."
+            else "Rights not verified. Download unavailable."
+        }
+        require(book.source == "archive" || fresh.url == book.url) { "The source file changed. Refresh this catalog entry before downloading." }
         lock.withLock {
-            require(eligible(book)) { "This file is outside the configured catalog policy." }
+            val book = fresh
             val savedOffer = library.offer(book.key)?.let { decode(it.payload).singleOrNull() }
-            require(savedOffer != null && savedOffer.rights == book.rights && (savedOffer.url == book.url || (book.source == "gutendex" && book.editionId.matches(Regex("[0-9]+")) && book.url == "https://www.gutenberg.org/cache/epub/${book.editionId}/pg${book.editionId}-images-3.epub"))) { "Refresh this catalog entry before downloading." }
+            require(savedOffer != null && eligible(savedOffer) && savedOffer.url == book.url && savedOffer.rights == book.rights && savedOffer.sourceSha1 == book.sourceSha1) { "Refresh this catalog entry before downloading." }
             val existing = library.download(book.key)?.let { reconcile(it) }
             if (existing != null && existing.status != "failed" &&
                 !(retry && existing.status in setOf("queued", "waiting"))) return@withLock existing
-            val directory = checkNotNull(app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS))
+            val directory = checkNotNull(app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)) { "Download storage is unavailable." }
+            check(directory.isDirectory || directory.mkdirs()) { "Download storage is unavailable." }
             val filename = "${UUID.randomUUID()}.${book.format}"
-            require(book.sizeBytes == null || directory.usableSpace >= book.sizeBytes) { "Insufficient space." }
+            val reserve = 16L * 1024 * 1024
+            val available = directory.usableSpace
+            require(available >= reserve && (book.sizeBytes == null || book.sizeBytes <= available - reserve)) {
+                "Not enough phone storage. Free some space and retry."
+            }
             val request = DownloadManager.Request(Uri.parse(book.url))
                 .setTitle(book.title)
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
@@ -176,6 +307,13 @@ class OpenShelfBackend(
     private suspend fun reconcile(record: DownloadRecord): DownloadRecord {
         if (record.status == "ready" && File(record.path).let { it.isFile && it.length() > 0 && (record.totalBytes == null || it.length() == record.totalBytes) }) return record
         if (record.systemId < 0) return record.copy(status = "failed", error = "Saved file is missing.").also { library.saveDownload(it) }
+        val saved = library.offer(record.key)?.let { decode(it.payload).firstOrNull() }
+        if (saved == null || !eligible(saved)) {
+            if (record.status == "failed") return record
+            manager.remove(record.systemId)
+            File(record.path).delete()
+            return record.copy(status = "failed", error = "Rights not verified. Download unavailable.").also { library.saveDownload(it) }
+        }
         val updated = manager.query(DownloadManager.Query().setFilterById(record.systemId))?.use { cursor ->
             if (!cursor.moveToFirst()) return@use null
             fun number(name: String) = cursor.getLong(cursor.getColumnIndexOrThrow(name))
@@ -193,10 +331,15 @@ class OpenShelfBackend(
                 }
                 DownloadManager.STATUS_SUCCESSFUL -> {
                     val offer = library.offer(record.key)?.let { decode(it.payload).firstOrNull() }
-                    if (file.isFile && supportedFile(file, record.format) && (offer == null || matchesSource(file,offer))) {
-                        "ready" to null
-                    } else {
-                        "failed" to "Missing or invalid book file."
+                    try {
+                        val requestedUrl = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_URI))
+                        if (file.isFile && supportedFile(file, record.format) && (offer != null && eligible(offer) && requestedUrl == offer.url && matchesSource(file,offer))) {
+                            "ready" to null
+                        } else "failed" to "Missing or invalid book file."
+                    } catch (_: OutOfMemoryError) {
+                        "failed" to "Not enough memory to verify this book. Close other apps and retry."
+                    } catch (e: Exception) {
+                        "failed" to "Could not verify the downloaded book. Retry."
                     }
                 }
                 else -> "failed" to when (val reason = number(DownloadManager.COLUMN_REASON).toInt()) {
@@ -215,9 +358,12 @@ class OpenShelfBackend(
         return updated
     }
 
-    private fun eligible(book: BookOffer): Boolean =
-        book.format in setOf("epub", "pdf") && book.rights.isNotBlank() &&
-            catalogs.any { it.name == book.source } && isTrustedUrl(book.url, approvedHosts)
+    private fun catalogEntry(book: BookOffer): Boolean =
+        book.format in setOf("epub", "pdf") && book.editionId.isNotBlank() && book.title.isNotBlank() &&
+            catalogs.any { it.name == book.source }
+
+    private fun eligible(book: BookOffer): Boolean = catalogEntry(book) && book.canDownload &&
+        isTrustedUrl(book.url, approvedHosts)
 
     private fun supportedFile(file: File, format: String): Boolean = runCatching {
         if (format == "pdf") {
@@ -240,16 +386,21 @@ class OpenShelfBackend(
             put(JSONObject().put("source", book.source).put("id", book.editionId)
                 .put("title", book.title).put("author", book.author).put("format", book.format)
                 .put("url", book.url).put("rights", book.rights)
-                .put("size", book.sizeBytes ?: JSONObject.NULL).put("share", book.redistributable).put("sha1",book.sourceSha1))
+                .put("size", book.sizeBytes ?: JSONObject.NULL).put("share", book.redistributable).put("sha1",book.sourceSha1)
+                .put("evidence",book.rightsEvidence).put("preview",book.previewAllowed))
         }
     }.toString()
 
-    private fun decode(payload: String): List<BookOffer> = JSONArray(payload).let { rows ->
+    private fun decode(payload: String, includeLegacy: Boolean = false): List<BookOffer> = JSONArray(payload).let { rows ->
         List(rows.length()) { index ->
             val row = rows.getJSONObject(index)
+            val reviewedLicense = if (row.getString("source") == "greenteapress")
+                CatalogPolicy.publisherLicense(row.getString("id"), row.getString("format"), row.getString("url")) else ""
             BookOffer(row.getString("source"), row.getString("id"), row.getString("title"),
-                row.getString("author"), row.getString("format"), row.getString("url"), row.getString("rights"),
-                if (row.isNull("size")) null else row.getLong("size"), row.getBoolean("share"), row.optString("sha1").takeIf { it.length == 40 })
-        }.filter(::eligible)
+                row.getString("author"), row.getString("format"), row.getString("url"), reviewedLicense.ifBlank { row.getString("rights") },
+                if (row.isNull("size")) null else row.getLong("size"), row.optBoolean("share"), row.optString("sha1").takeIf { it.length == 40 },
+                row.optString("evidence"), row.optBoolean("preview"))
+        }.filter { catalogEntry(it) || (includeLegacy && it.source in setOf("greenteapress", "googlebooks")) }
+            .map { if (!CatalogPolicy.activeSource(it.source)) it.copy(url = "", rightsEvidence = "", previewAllowed = false, redistributable = false) else it }
     }
 }

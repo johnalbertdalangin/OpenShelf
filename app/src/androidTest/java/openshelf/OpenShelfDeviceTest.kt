@@ -17,11 +17,11 @@ class OpenShelfDeviceTest {
     @Test fun homeSearchAndBookDetails() {
         compose.waitUntil(30000) { compose.onAllNodesWithText("Your library is empty. Search for a book to download.").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Search books, authors, subjects").performClick()
-        compose.onNode(hasSetTextAction()).performTextInput("Think Python")
+        compose.onNode(hasSetTextAction()).performTextInput("College Algebra")
         compose.onNode(hasSetTextAction()).performImeAction()
-        compose.waitUntil(30000) { compose.onAllNodesWithText("Think Python, 2nd edition").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("Think Python, 2nd edition").performClick()
-        compose.onNodeWithText("Download free").assertExists()
+        compose.waitUntil(30000) { compose.onAllNodesWithText("College Algebra 2e").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("College Algebra 2e").performClick()
+        compose.onNodeWithText("Download PDF").assertExists()
     }
 
     @Test fun collectionLinkRoundtripAndUnknownProviderDenied() {
@@ -33,7 +33,7 @@ class OpenShelfDeviceTest {
     }
 
     @Test fun bundledSearchMatchesPartialTitlesAuthorsAndSubjects() {
-        Assert.assertEquals("345", localSearch("drac", SearchMode.TITLE_OR_AUTHOR).single().editionId)
+        Assert.assertEquals("345", localSearch("drac", SearchMode.TITLE_OR_AUTHOR).first { it.source == "gutendex" }.editionId)
         Assert.assertEquals("98", localSearch("dickens cities", SearchMode.TITLE_OR_AUTHOR).single().editionId)
         Assert.assertEquals("345", localSearch("horror", SearchMode.CATEGORY).first { it.editionId == "345" }.editionId)
         Assert.assertTrue(localSearch("dracula", SearchMode.CATEGORY).isEmpty())

@@ -46,7 +46,7 @@ public final class EpubSpine {
         return ((Element)roots.item(0)).getAttribute("full-path");
     }
 
-    public static byte[] cover(File file) throws Exception {
+    public static String coverPath(File file) throws Exception {
         try (ZipFile zip = new ZipFile(file)) {
             String opf = packagePath(zip);
             Document pkg = xml(zip, opf);
@@ -64,10 +64,49 @@ public final class EpubSpine {
                     && !item.getAttribute("id").equals(id)) continue;
                 URI uri = new URI(null,null,"/"+opf,null).resolve(item.getAttribute("href"));
                 if (uri.getScheme() == null && uri.getAuthority() == null && uri.getPath().startsWith("/"))
-                    return read(zip, uri.getPath().substring(1), 12_000_000);
+                    return uri.getPath().substring(1);
             }
             return null;
         }
+    }
+
+    public static byte[] cover(File file) throws Exception {
+        String path = coverPath(file);
+        return path == null ? null : image(file, path);
+    }
+
+    /** Stream a bounded image entry; closing the stream also closes the ZIP. */
+    public static InputStream openImage(File file, String path) throws IOException {
+        final long limit = 12_000_000L;
+        ZipFile zip = new ZipFile(file);
+        try {
+            ZipEntry entry = zip.getEntry(path);
+            if (entry == null || entry.isDirectory() || entry.getSize() < 0 || entry.getSize() > limit)
+                throw new IOException("Invalid or oversized image resource.");
+            InputStream source = zip.getInputStream(entry);
+            return new FilterInputStream(source) {
+                private long remaining = entry.getSize();
+                private boolean closed;
+                @Override public int read() throws IOException {
+                    if (remaining == 0) return -1;
+                    int n = super.read(); if (n >= 0) remaining--; return n;
+                }
+                @Override public int read(byte[] b, int off, int len) throws IOException {
+                    if (len == 0) return 0;
+                    if (remaining == 0) return -1;
+                    int n = super.read(b, off, (int)Math.min(len, remaining));
+                    if (n > 0) remaining -= n; return n;
+                }
+                @Override public long skip(long n) throws IOException {
+                    long skipped = super.skip(Math.min(n, remaining)); remaining -= skipped; return skipped;
+                }
+                @Override public int available() throws IOException { return (int)Math.min(super.available(), remaining); }
+                @Override public boolean markSupported() { return false; }
+                @Override public void close() throws IOException {
+                    if (!closed) { closed = true; try { super.close(); } finally { zip.close(); } }
+                }
+            };
+        } catch (IOException | RuntimeException e) { zip.close(); throw e; }
     }
 
     public static List<String> paths(File file) throws Exception {

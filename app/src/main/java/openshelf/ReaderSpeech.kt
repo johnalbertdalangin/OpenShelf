@@ -12,13 +12,26 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 
-internal fun pdfText(context: Context, file: File, page: Int): String {
+private class TextLimitReached : java.io.IOException()
+
+internal fun pdfText(context: Context, file: File, page: Int, limit: Int = 250_000): String {
     PDFBoxResourceLoader.init(context.applicationContext)
-    return PDDocument.load(file).use {
-        val stripper = PDFTextStripper()
-        stripper.startPage = page + 1
-        stripper.endPage = page + 1
-        stripper.getText(it)
+    val scratch = com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly().setTempDir(context.cacheDir)
+    return PDDocument.load(file, scratch).use { document ->
+        val stripper = PDFTextStripper().apply { startPage = page + 1; endPage = page + 1 }
+        val text = StringBuilder(minOf(limit, 4096))
+        val writer = object : java.io.Writer() {
+            override fun write(cbuf: CharArray, off: Int, len: Int) {
+                val n = minOf(len, limit - text.length)
+                if (n > 0) text.append(cbuf, off, n)
+                if (len > n) throw TextLimitReached()
+            }
+            override fun flush() {}
+            override fun close() {}
+        }
+        try { stripper.writeText(document, writer) }
+        catch (e: TextLimitReached) { if (limit > 512) throw java.io.IOException("This page contains too much text to read aloud.", e) }
+        text.toString()
     }
 }
 

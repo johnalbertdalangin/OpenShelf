@@ -1,11 +1,7 @@
 package ph.edu.openshelf.data
 
-import java.net.URI
-import java.net.URLEncoder
-import javax.net.ssl.HttpsURLConnection
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.net.URLEncoder
 
 enum class SearchMode { TITLE_OR_AUTHOR, CATEGORY }
 
@@ -19,9 +15,13 @@ data class BookOffer(
     val rights: String,
     val sizeBytes: Long? = null,
     val redistributable: Boolean = false,
-    val sourceSha1: String? = null
+    val sourceSha1: String? = null,
+    val rightsEvidence: String = "",
+    val previewAllowed: Boolean = false
 ) {
     val key: String get() = "$source:$editionId:$format"
+    val canDownload: Boolean get() = CatalogPolicy.canDownload(source, editionId, format, url, rights, rightsEvidence, sourceSha1)
+    val canShare: Boolean get() = CatalogPolicy.canShare(source, editionId, format, url, rights, rightsEvidence, sourceSha1)
 }
 
 interface Catalog {
@@ -34,6 +34,7 @@ data class RightsApproval(val label: String, val redistributable: Boolean = fals
 internal fun isTrustedUrl(url: String, hosts: Set<String>) = CatalogPolicy.trustedUrl(url, hosts)
 
 class GutendexCatalog(
+    private val request: suspend (String) -> JSONObject = { catalogJson(it) },
     private val approve: (editionId: String, format: String, url: String) -> RightsApproval?
 ) : Catalog {
     override val name = "gutendex"
@@ -46,45 +47,32 @@ class GutendexCatalog(
     suspend fun resolve(id: String): List<BookOffer> =
         if (id.matches(Regex("[1-9][0-9]{0,8}"))) fetch("ids", id) else emptyList()
 
-    private suspend fun fetch(parameter: String, value: String): List<BookOffer> =
-        withContext(Dispatchers.IO) {
-            val encoded = URLEncoder.encode(value, "UTF-8")
-            val endpoint = URI("https://gutendex.com/books/?copyright=false&$parameter=$encoded").toURL()
-            val connection = endpoint.openConnection() as HttpsURLConnection
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 7000
-            connection.readTimeout = 7000
-            try {
-                check(connection.responseCode == 200) { "HTTP ${connection.responseCode}" }
-                val books = connection.inputStream.bufferedReader().use {
-                    JSONObject(it.readText()).getJSONArray("results")
+    private suspend fun fetch(parameter: String, value: String): List<BookOffer> {
+        val encoded = URLEncoder.encode(value, "UTF-8")
+        val books = request("https://gutendex.com/books/?$parameter=$encoded").getJSONArray("results")
+        return buildList {
+            for (index in 0 until books.length()) {
+                val book = books.getJSONObject(index)
+                val number = book.optInt("id", -1)
+                if (number <= 0) continue
+                val id = number.toString()
+                if (parameter == "ids" && id != value) continue
+                val formats = book.getJSONObject("formats")
+                val authors = book.getJSONArray("authors")
+                val author = (0 until authors.length()).joinToString(", ") {
+                    authors.getJSONObject(it).optString("name")
                 }
-                buildList {
-                    for (index in 0 until books.length()) {
-                        val book = books.getJSONObject(index)
-                        if (book.opt("copyright") != false) continue
-                        val number = book.optInt("id", -1)
-                        if (number <= 0) continue
-                        val id = number.toString()
-                        if (parameter == "ids" && id != value) continue
-                        val formats = book.getJSONObject("formats")
-                        val authors = book.getJSONArray("authors")
-                        val author = (0 until authors.length()).joinToString(", ") {
-                            authors.getJSONObject(it).optString("name")
-                        }
-                        for ((mime, format) in listOf("application/epub+zip" to "epub", "application/pdf" to "pdf")) {
-                            val url = formats.optString(mime)
-                            if (!isTrustedUrl(url, setOf("www.gutenberg.org", "gutenberg.org"))) continue
-                            val approval = approve(id, format, url) ?: continue
-                            add(BookOffer(name, id, book.getString("title"), author, format,
-                                url, approval.label, redistributable = approval.redistributable))
-                        }
-                    }
+                for ((mime, format) in listOf("application/epub+zip" to "epub", "application/pdf" to "pdf")) {
+                    val url = formats.optString(mime)
+                    if (!isTrustedUrl(url, setOf("www.gutenberg.org", "gutenberg.org"))) continue
+                    val approval = approve(id, format, url) ?: continue
+                    add(BookOffer(name, id, book.getString("title"), author, format,
+                        url, if (book.opt("copyright") == false) approval.label else "Rights not verified"))
                 }
-            } finally {
-                connection.disconnect()
             }
         }
+    }
+
 }
 
 class ReviewedCatalog(
@@ -96,6 +84,10 @@ class ReviewedCatalog(
     init {
         require(entries.all { it.offer.source == name })
     }
+
+    fun allOffers(): List<BookOffer> = entries.map { it.offer }
+
+    fun edition(id: String): List<BookOffer> = entries.map { it.offer }.filter { it.editionId == id }
 
     fun match(query: String, mode: SearchMode): List<BookOffer> =
         entries.filter {

@@ -68,6 +68,7 @@ interface LibraryDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun addBookmark(bookmark: Bookmark): Long
     @Query("SELECT * FROM bookmarks WHERE bookKey = :key ORDER BY id") suspend fun bookmarks(key: String): List<Bookmark>
     @Query("DELETE FROM bookmarks WHERE id = :id") suspend fun deleteBookmark(id: Long)
+    @Query("UPDATE bookmarks SET label = :label WHERE id = :id") suspend fun renameBookmark(id: Long, label: String)
 
     @Insert suspend fun createCollection(collection: ReadingCollection): Long
     @Update suspend fun renameCollection(collection: ReadingCollection)

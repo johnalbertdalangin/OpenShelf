@@ -58,6 +58,10 @@ import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
 import android.content.Intent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import android.speech.RecognizerIntent
@@ -77,7 +81,12 @@ private val TextLight = Color(0xFF1B2F29)
 private val TextDark = Color(0xFFD8E0DB)
 private val MutedLight = Color(0xFF5E6F68)
 private val MutedDark = Color(0xFF91A097)
-private val SpacingPage = 22.dp
+private val SpacingPage: Dp
+    @Composable get() = when (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp) {
+        in 0..359 -> 12.dp
+        in 360..599 -> 16.dp
+        else -> 24.dp
+    }
 private val ShapeCard = RoundedCornerShape(20.dp)
 private val ShapeControl = RoundedCornerShape(16.dp)
 
@@ -109,13 +118,13 @@ class ShelfCollection(
 }
 
 val books = listOf(
-    Book("Pride and Prejudice", "Jane Austen", "EPUB", "Size unavailable", "Project Gutenberg", Color(0xFFE4C9B3),
+    Book("Pride and Prejudice", "Jane Austen", "EPUB", "Size unavailable", "Gutendex", Color(0xFFE4C9B3),
         "Elizabeth Bennet meets the proud Mr. Darcy in a witty story of first impressions, family, and finding your own way. First published in 1813."),
-    Book("Alice in Wonderland", "Lewis Carroll", "EPUB", "Size unavailable", "Project Gutenberg", Color(0xFFBAD1C8), "A girl follows a white rabbit into a curious world."),
-    Book("Frankenstein", "Mary Shelley", "EPUB", "Size unavailable", "Project Gutenberg", Color(0xFFBCC8DE), "A young scientist creates life, and cannot bear the result."),
-    Book("The Adventures of Sherlock Holmes", "Arthur Conan Doyle", "EPUB", "Size unavailable", "Project Gutenberg", Color(0xFFE1B247), "Sherlock Holmes investigates a collection of curious cases in Victorian London."),
+    Book("Alice in Wonderland", "Lewis Carroll", "EPUB", "Size unavailable", "Gutendex", Color(0xFFBAD1C8), "A girl follows a white rabbit into a curious world."),
+    Book("Frankenstein", "Mary Shelley", "EPUB", "Size unavailable", "Gutendex", Color(0xFFBCC8DE), "A young scientist creates life, and cannot bear the result."),
+    Book("The Adventures of Sherlock Holmes", "Arthur Conan Doyle", "EPUB", "Size unavailable", "Gutendex", Color(0xFFE1B247), "Sherlock Holmes investigates a collection of curious cases in Victorian London."),
 )
-enum class Route { Home, Search, Browse, Details, Downloads, Library, Reader, Collections, NewCol, EditCol, Share, Nearby, Preview, Settings }
+enum class Route { Home, Search, Browse, Details, Downloads, Library, Reader, Collections, NewCol, EditCol, AddColBooks, Share, Nearby, Preview, Settings }
 
 class Pal(
     val bg: Color,
@@ -157,32 +166,57 @@ class S(val data: ConnectedShelf, val scope: CoroutineScope) {
         }
     }
     fun offer(b: Book) = b.offer ?: featuredOffers.first { it.title == b.title }
-    fun sameEdition(a: Book, b: Book) = offer(a).let { first ->
-        offer(b).let { second -> first.source == second.source && first.editionId == second.editionId }
+    fun collectionKey(book: Book) = offer(book).let { it.source to it.editionId }
+    fun sameEdition(a: Book, b: Book) = collectionKey(a) == collectionKey(b)
+    fun requestCollection(book: Book) {
+        goTab(Route.Collections)
+        pendingCollectionBook = book
+        collectionFeedback = null
     }
     fun download(b: Book, retry: Boolean = false) {
         data.error = ""
+        if (!offer(b).canDownload) {
+            data.error = if (offer(b).source == "archive") "Source download unavailable." else "Rights not verified. Download unavailable."
+            return
+        }
         goTab(Route.Downloads)
         scope.launch {
-            try { data.backend.enqueue(offer(b), wifi, retry); data.refresh() }
-            catch (e: Exception) { data.error = e.message ?: "Download failed." }
+            try {
+                val selected = offer(b)
+                // A bundled match can be tapped before the search coroutine stores it.
+                if (selected in localOffers && data.backend.library.offer(selected.key) == null)
+                    data.backend.rememberBooks(listOf(selected))
+                data.backend.enqueue(selected, wifi, retry); data.refresh()
+            }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                data.error = e.message ?: "Download failed."
+                try { register(data.backend.knownBooks()) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { /* Keep the original download error visible. */ }
+            }
         }
     }
     fun openBook(b: Book) {
         scope.launch {
             val key = offer(b).key
-            val stored = data.backend.library.progress(key)
-            sel = b
-            page = stored?.locator?.toIntOrNull() ?: 0
-            bookmarkedPages.clear()
-            bookmarkedPages.addAll(data.backend.library.bookmarks(key).map { "$key:${it.locator}" })
-            go(Route.Reader)
+            try {
+                val stored = data.backend.library.progress(key)
+                sel = b
+                page = stored?.locator?.toIntOrNull() ?: 0
+                go(Route.Reader)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { data.error = e.message ?: "Could not open this book." }
         }
     }
     fun turnPage(number: Int) {
         page = number
         val position = ReadingProgress(offer(sel).key, number.toString())
-        scope.launch { data.backend.library.saveProgress(position) }
+        scope.launch {
+            try { data.backend.library.saveProgress(position) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { data.error = "Could not save reading progress. Check device storage." }
+        }
     }
     val stack = mutableStateListOf(Route.Home)
     var tab by mutableStateOf(Route.Home)
@@ -190,12 +224,12 @@ class S(val data: ConnectedShelf, val scope: CoroutineScope) {
     var searchCategory by mutableStateOf(false)
     var filter by mutableStateOf("All")
     var browseTitle by mutableStateOf("All Books")
-    var browseBooks by mutableStateOf(books)
+    var browseFilter by mutableStateOf("All")
     var homeGenre by mutableStateOf("All Books")
     var sel by mutableStateOf(books[0])
     val downloadedBooks = mutableStateListOf<Book>()
     var size by mutableStateOf(18); var contrast by mutableStateOf(false)
-    var theme by mutableStateOf("Light"); var wifi by mutableStateOf(true)
+    var theme by mutableStateOf(data.context.getSharedPreferences("reader-settings", 0).getString("theme", "Light")?.takeIf { it in listOf("System", "Light", "Dark", "Sepia") } ?: "Light"); var wifi by mutableStateOf(true)
     var colName by mutableStateOf("")
     var colDescription by mutableStateOf("")
     var showCollectionNameError by mutableStateOf(false)
@@ -210,10 +244,10 @@ class S(val data: ConnectedShelf, val scope: CoroutineScope) {
     val activeCollection: ShelfCollection?
         get() = collections.firstOrNull { it.id == activeCollectionId }
     var page by mutableStateOf(0)
-    var readTheme by mutableStateOf("Sepia")
+    
     var readFont by mutableStateOf("Times New Roman")
     var readerControlsExpanded by mutableStateOf(true)
-    val bookmarkedPages = mutableStateListOf<String>()
+    
     val cur get() = stack.last()
     fun go(r: Route) {
         if (r == Route.Reader) {
@@ -221,9 +255,9 @@ class S(val data: ConnectedShelf, val scope: CoroutineScope) {
         }
         stack.add(r)
     }
-    fun browse(title: String, items: List<Book>) {
+    fun browseSubject(title: String) {
         browseTitle = title
-        browseBooks = items
+        browseFilter = "All"
         stack.add(Route.Browse)
     }
     fun back() {
@@ -236,6 +270,7 @@ class S(val data: ConnectedShelf, val scope: CoroutineScope) {
         if (cur == Route.EditCol && pendingCollectionCreationId == activeCollectionId) {
             pendingCollectionCreationId = null
         }
+        pendingCollectionBook = null
         stack.clear()
         stack.add(r)
         tab = r
@@ -260,7 +295,7 @@ fun OpenShelfApp(incoming: String?, consumed: () -> Unit) {
     }
     LaunchedEffect(incoming) {
         if (incoming != null) {
-            s.preview = runCatching { CollectionLinks.decode(incoming,setOf("gutendex","archive","greenteapress")) }.getOrNull()
+            s.preview = runCatching { CollectionLinks.decode(incoming,setOf("gutendex","archive","openstax","standardebooks","greenteapress","googlebooks")) }.getOrNull()
             s.previewError = if (s.preview == null) "Invalid or unsupported collection link." else ""
             s.go(Route.Preview)
             consumed()
@@ -274,7 +309,7 @@ fun OpenShelfApp(incoming: String?, consumed: () -> Unit) {
             }
             val saved = s.data.records.filter { it.status == "ready" }.map { record ->
                 s.known.firstOrNull { s.offer(it).key == record.key }
-                    ?: BookOffer(record.key.substringBefore(":"), record.key.substringAfter(":").substringBefore(":"), record.title, "", record.format, "", "Saved edition · Rights information unavailable").displayBook()
+                    ?: record.savedBook()
             }
             if (s.downloadedBooks.toList() != saved) {
                 s.downloadedBooks.clear()
@@ -284,7 +319,9 @@ fun OpenShelfApp(incoming: String?, consumed: () -> Unit) {
         }
     }
     val motionEnabled = systemAnimationsEnabled(context)
-    val p = when (s.theme) {
+    val darkSystem = isSystemInDarkTheme()
+    val resolvedTheme = if (s.theme == "System") (if (darkSystem) "Dark" else "Light") else s.theme
+    val p = when (resolvedTheme) {
         "Dark" -> Pal(
             if (s.contrast) Color.Black else SurfaceDark,
             if (s.contrast) Color(0xFF111111) else CardDark,
@@ -318,12 +355,30 @@ fun OpenShelfApp(incoming: String?, consumed: () -> Unit) {
             ErrorRed, s.contrast
         )
     }
+    val activity = generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }.filterIsInstance<android.app.Activity>().firstOrNull()
+    SideEffect {
+        activity?.window?.let { window ->
+            androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                isAppearanceLightStatusBars = resolvedTheme != "Dark"
+                isAppearanceLightNavigationBars = resolvedTheme != "Dark"
+            }
+        }
+    }
     BackHandler(enabled = s.stack.size > 1) { s.back() }
+    val colors = (if (resolvedTheme == "Dark") androidx.compose.material3.darkColorScheme() else androidx.compose.material3.lightColorScheme()).copy(
+        primary = p.accent, onPrimary = p.accentContent, primaryContainer = p.accentSurface, onPrimaryContainer = p.text,
+        secondary = p.accent, onSecondary = p.accentContent, secondaryContainer = p.accentSurface, onSecondaryContainer = p.text,
+        background = p.bg, onBackground = p.text, surface = p.card, onSurface = p.text,
+        surfaceVariant = p.accentSurface, onSurfaceVariant = p.muted, outline = p.outline, error = p.error,
+        surfaceTint = p.accent, surfaceContainer = p.card, surfaceContainerHigh = p.card, surfaceContainerHighest = p.card,
+        surfaceContainerLow = p.card, surfaceContainerLowest = p.bg)
+    androidx.compose.material3.MaterialTheme(colorScheme = colors) {
     CompositionLocalProvider(LocalPal provides p, LocalMotionEnabled provides motionEnabled) {
         Column(Modifier.fillMaxSize().background(p.bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
-            Box(Modifier.weight(1f)) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                 AnimatedContent(
                     targetState = s.cur,
+                    modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
                     transitionSpec = {
                         if (motionEnabled) {
                             (fadeIn(tween(190)) + slideInHorizontally(tween(190)) { it / 24 }) togetherWith
@@ -337,6 +392,7 @@ fun OpenShelfApp(incoming: String?, consumed: () -> Unit) {
             }
             if (s.cur != Route.Reader) NavBar(s)
         }
+    }
     }
 }
 
@@ -527,7 +583,7 @@ private fun ActionIconButton(
     val showCircle = (isSettings || outlinedCircle) && !pressed
     val background = when {
         pressed -> p.accentSurface
-        isSettings -> Color.White
+        isSettings -> p.card
         outlinedCircle -> circleBackground ?: p.card
         else -> Color.Transparent
     }
@@ -555,11 +611,12 @@ fun Page(
     titleFamily: FontFamily? = null,
     contentTopSpacing: Dp = 16.dp,
     circleBackButton: Boolean = true,
+    brandHeader: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalPal.current
-    val pageInset = if (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 380) 14.dp else SpacingPage
-    Column(Modifier.fillMaxSize().background(bg ?: p.bg).verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp)) {
+    val pageInset = SpacingPage
+    Column(Modifier.fillMaxSize().background(bg ?: p.bg).verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 48.dp)) {
             if (!root) {
                 ActionIconButton(
@@ -571,12 +628,25 @@ fun Page(
                 )
                 Spacer(Modifier.width(if (circleBackButton) 12.dp else 4.dp))
             }
-            T(title, if (root) (titleSize ?: 32) else (titleSize ?: 24), FontWeight.Bold, headerColor ?: p.text, mod = Modifier.weight(1f), family = titleFamily)
+            if (brandHeader) {
+                Box(Modifier.weight(1f).padding(end = 8.dp), contentAlignment = Alignment.CenterStart) {
+                    val backing = if (p.bg.luminance() < 0.25f) {
+                        Modifier.background(SurfaceLight, RoundedCornerShape(10.dp)).padding(6.dp)
+                    } else Modifier
+                    Image(
+                        painter = painterResource(R.drawable.openshelf_logo),
+                        contentDescription = title,
+                        modifier = Modifier.widthIn(max = 180.dp).fillMaxWidth().height(82.dp).then(backing)
+                    )
+                }
+            } else {
+                T(title, if (root) (titleSize ?: 32) else (titleSize ?: 24), FontWeight.Bold, headerColor ?: p.text, mod = Modifier.weight(1f), family = titleFamily)
+            }
             if (root) {
                 ActionIconButton(NavIcon.Settings, "Settings", p.accent, onClick = { s.go(Route.Settings) })
             }
         }
-        Spacer(Modifier.height(contentTopSpacing))
+        Spacer(Modifier.height(contentTopSpacing.coerceAtLeast(8.dp)))
         content()
         Spacer(Modifier.height(16.dp))
     }
@@ -586,7 +656,7 @@ fun Page(
 fun Card(mod: Modifier = Modifier, bg: Color? = null, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
     val p = LocalPal.current
     val m = mod.fillMaxWidth().shadow(2.dp, ShapeCard).clip(ShapeCard).background(bg ?: p.card)
-    Column((if (onClick != null) m.clickable(role = Role.Button, onClick = onClick) else m).padding(18.dp), content = content)
+    Column((if (onClick != null) m.clickable(role = Role.Button, onClick = onClick) else m).padding(if (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360) 12.dp else 16.dp), content = content)
 }
 
 @Composable
@@ -603,7 +673,7 @@ fun Btn(
     mod: Modifier = Modifier,
     fillWidth: Boolean = true,
     contentAlignment: Alignment = Alignment.CenterStart,
-    contentPadding: Dp = 20.dp,
+    contentPadding: Dp = 16.dp,
     contentVerticalPadding: Dp = 12.dp,
     minHeight: Dp = 52.dp,
     textSize: Int = 17,
@@ -628,7 +698,7 @@ fun Btn(
     }
     val buttonModifier = if (fillWidth) mod.fillMaxWidth() else mod
     Box(
-        buttonModifier.heightIn(min = minHeight).shadow(2.dp, ShapeControl).clip(ShapeControl)
+        buttonModifier.heightIn(min = minHeight.coerceAtLeast(48.dp)).shadow(2.dp, ShapeControl).clip(ShapeControl)
             .background(buttonBackground)
             .then(if (outlineColor != null) Modifier.border(1.dp, outlineColor, ShapeControl) else Modifier)
             .clickable(interactionSource = interactionSource, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
@@ -670,14 +740,19 @@ fun Chips(items: List<String>, sel: String, onSel: (String) -> Unit) {
 }
 
 @Composable
-fun Cover(b: Book, mod: Modifier, fs: Int = 22) {
+fun Cover(b: Book, mod: Modifier, fs: Int = 22, allowLargePreview: Boolean = false) {
     Box(mod.clip(RoundedCornerShape(12.dp)).background(b.color)) {
       Row(Modifier.matchParentSize()) {
         Box(Modifier.width(5.dp).fillMaxHeight().background(Color(0x22000000)))
         Column(Modifier.fillMaxSize().padding(horizontal = (fs * 0.6).dp, vertical = (fs * 0.6).dp), verticalArrangement = Arrangement.SpaceBetween) {
             Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF1B2F29)))
-            T(b.title, fs, FontWeight.SemiBold, Color(0xFF1B2F29))
-            T(if (fs > 16) b.author.uppercase() else b.author, maxOf(fs / 2, 9), color = Color(0xFF1B2F29))
+            if (fs <= 12) {
+                AppIcon(NavIcon.Library, Color(0xFF1B2F29), Modifier.size(24.dp).align(Alignment.CenterHorizontally))
+                Text(b.fmt, fontSize = 9.sp, color = Color(0xFF1B2F29), maxLines = 1)
+            } else {
+                Text(b.title, fontSize = fs.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF1B2F29), maxLines = 4, overflow = TextOverflow.Ellipsis)
+                Text(b.author.uppercase(), fontSize = maxOf(fs / 2, 9).sp, color = Color(0xFF1B2F29), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
             Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xFF1B2F29)))
         }
     }
@@ -689,9 +764,9 @@ fun Cover(b: Book, mod: Modifier, fs: Int = 22) {
         }
         val context = LocalContext.current
         val saved = ConnectedShelf.get(context).records.firstOrNull { it.key == offer?.key && it.status == "ready" }
-        val thumbnail by produceState<android.graphics.Bitmap?>(null, saved?.path) {
+        val thumbnail by produceState<android.graphics.Bitmap?>(null, saved?.path, allowLargePreview) {
             value = null
-            if (saved != null) value = withContext(Dispatchers.IO) { bookThumbnail(saved) }
+            if (saved != null && (!needsManualPreview(saved) || allowLargePreview)) value = withContext(Dispatchers.IO) { bookWork { bookThumbnail(saved) } }
         }
         val localImage = thumbnail
         if (localImage != null) Image(localImage.asImageBitmap(), null, Modifier.matchParentSize(), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
@@ -756,7 +831,7 @@ private fun ReaderPageButton(
                 contentDescription = "$label page"
                 if (!enabled) disabled()
             }
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 6.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -766,10 +841,11 @@ private fun ReaderPageButton(
         }
         Text(
             text = label,
-            fontSize = 15.sp,
+            fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             color = foreground,
             maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             softWrap = false
         )
         if (icon == NavIcon.ChevronRight) {
@@ -801,6 +877,7 @@ fun Screen(s: S, route: Route = s.cur) = when (route) {
     Route.Collections -> CollectionsScreen(s)
     Route.NewCol -> NewColScreen(s)
     Route.EditCol -> EditColScreen(s)
+    Route.AddColBooks -> AddCollectionBooksScreen(s)
     Route.Share -> ShareScreen(s)
     Route.Nearby -> NearbyScreen(s)
     Route.Preview -> PreviewScreen(s)
@@ -814,25 +891,63 @@ fun HomeScreen(s: S) = Page(
     root = true,
     titleSize = 36,
     titleFamily = FontFamily.Serif,
-    contentTopSpacing = 0.dp
+    contentTopSpacing = 0.dp,
+    brandHeader = true
 ) {
     val p = LocalPal.current
     T("Free to discover. Yours to keep.", 18, color = p.muted)
     Spacer(Modifier.height(20.dp))
     Row(
-        Modifier.fillMaxWidth().shadow(2.dp, ShapeCard).clip(ShapeCard).background(p.card)
+        Modifier.fillMaxWidth().clip(ShapeControl).background(p.card).border(1.dp, p.outline, ShapeControl)
             .clickable(role = Role.Button, onClick = { s.go(Route.Search) })
             .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         AppIcon(NavIcon.Search, p.muted, Modifier.size(24.dp)); Spacer(Modifier.width(12.dp))
-        T(s.query.ifBlank { "Search books, authors, subjects" }, 18, color = if (s.query.isBlank()) p.muted else p.text)
+        Text(s.query.ifBlank { "Search books, authors, subjects" }, fontSize = 16.sp,
+            color = if (s.query.isBlank()) p.muted else p.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f))
     }
     Spacer(Modifier.height(24.dp))
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Btn("Nearby sharing") { s.activeCollectionId = null; s.go(Route.Nearby) }
+    var importing by remember { mutableStateOf(false) }
+    Btn("Open shared reading list") { importing = !importing }
+    if (importing) {
+        var link by remember { mutableStateOf("") }
+        fun preview(text: String) {
+            s.preview = runCatching { CollectionLinks.decode(text.trim(),setOf("gutendex","archive","openstax","standardebooks","greenteapress","googlebooks")) }.getOrNull()
+            s.previewError = if (s.preview == null) "Invalid reading list. Paste the complete OpenShelf link." else ""
+            s.go(Route.Preview)
+        }
+        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) s.scope.launch {
+                val text = withContext(Dispatchers.IO) {
+                    runCatching { s.data.context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+                        val chars = CharArray(8193)
+                        val out = StringBuilder()
+                        while (out.length < chars.size) {
+                            val n = reader.read(chars,0,chars.size-out.length)
+                            if (n < 0) break
+                            out.append(chars,0,n)
+                        }
+                        out.toString()
+                    } }.getOrNull()
+                }
+                preview(text.orEmpty())
+            }
+        }
+        androidx.compose.material3.OutlinedTextField(value = link,onValueChange = { link = it.take(8192) },label = { Text("Paste OpenShelf link") })
+        Btn("Preview list", enabled = link.isNotBlank()) { preview(link) }
+        Btn("Open text file") { picker.launch(arrayOf("text/plain", "application/octet-stream")) }
+    }
+    }
+    Spacer(Modifier.height(16.dp))
     T("Browse by subject", 20, FontWeight.Bold)
+    Spacer(Modifier.height(8.dp))
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         listOf("Classics", "Adventure", "Fantasy", "Mystery", "Biography", "History").forEach { subject ->
-            Btn(subject, fillWidth = false) { s.searchCategory = true; s.query = subject; s.go(Route.Search) }
+            Btn(subject, fillWidth = false) { s.browseSubject(subject) }
         }
     }
     Spacer(Modifier.height(20.dp))
@@ -840,55 +955,100 @@ fun HomeScreen(s: S) = Page(
     if (s.downloadedBooks.isEmpty()) {
         Foot("Your library is empty. Search for a book to download.")
     } else {
-        s.downloadedBooks.take(3).forEach { book ->
-            Btn(book.title) { s.openBook(book) }
+        Spacer(Modifier.height(10.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            s.downloadedBooks.take(3).forEach { book ->
+                key(s.offer(book).key) { LibraryPreview(s, book) }
+            }
+            Btn("View library") { s.goTab(Route.Library) }
         }
-        Btn("View library") { s.goTab(Route.Library) }
     }
 }
 
 @Composable
-fun BrowseScreen(s: S) = Page(s, s.browseTitle) {
+fun BrowseScreen(s: S) = SearchScreen(s, subject = s.browseTitle)
+
+@Composable
+private fun CompactAction(label: String, enabled: Boolean = true, description: String = label, onClick: () -> Unit) {
     val p = LocalPal.current
-    T(if (s.browseTitle == "Selected classics") "Selected classics" else "${s.browseBooks.size} featured books", 15, color = p.muted)
-    Spacer(Modifier.height(12.dp))
-    if (s.browseBooks.isEmpty()) {
-        Card {
-            T("No featured books in this genre yet", 18, FontWeight.SemiBold)
-            Spacer(Modifier.height(6.dp))
-            T("Use Search to find more titles.", 15, color = p.muted)
-        }
-    } else s.browseBooks.forEach { book ->
-        Card(Modifier.padding(bottom = 12.dp), onClick = { s.sel = book; s.page = 0; s.go(Route.Details) }) {
-            Row {
-                Cover(book, Modifier.width(68.dp).height(100.dp), 11)
-                Spacer(Modifier.width(16.dp))
-                Column(Modifier.weight(1f)) {
-                    T(book.title, 19, FontWeight.Bold)
-                    T(book.author, 16, color = p.muted)
-                    T("${book.fmt} · ${book.mb}", 15, FontWeight.SemiBold, p.accent)
-                    T(book.source, 14, color = p.muted)
-                    T("Public domain (US)", 14, color = p.muted)
+    androidx.compose.material3.TextButton(onClick = onClick, enabled = enabled,
+        modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = description }) {
+        T(label, 14, FontWeight.SemiBold, if (enabled) p.accent else p.muted)
+    }
+}
+
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+private fun SearchFilterRow(label: String, options: List<String>, selected: String, onSelect: (String) -> Unit) {
+    val p = LocalPal.current
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        T(label, 13, FontWeight.SemiBold, color = p.muted)
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            options.forEach { option ->
+                val active = option == selected
+                val shape = RoundedCornerShape(12.dp)
+                Box(Modifier.heightIn(min = 48.dp).clip(shape)
+                    .background(if (active) p.accent else p.card)
+                    .border(1.dp, if (active) p.accent else p.outline, shape)
+                    .clickable(role = Role.Tab) { onSelect(option) }
+                    .semantics { stateDescription = if (active) "Selected" else "Not selected" }
+                    .padding(horizontal = 14.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+                    T(option, 14, if (active) FontWeight.Bold else FontWeight.Medium,
+                        color = if (active) p.accentContent else p.accent)
                 }
             }
         }
     }
-    Foot("Featured editions from Project Gutenberg")
 }
 
 @Composable
-fun SearchScreen(s: S) {
+private fun SearchBookCard(title: String, author: String, source: String,
+    cover: @Composable () -> Unit, onDetails: () -> Unit, modifier: Modifier = Modifier,
+    action: @Composable ColumnScope.() -> Unit) {
     val p = LocalPal.current
-    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(16.dp)
+    Row(modifier.fillMaxWidth().clip(shape).background(p.card).border(1.dp, p.outline, shape)
+        .clickable(role = Role.Button, onClick = onDetails).padding(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+        cover()
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = p.text,
+                maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (author.isNotBlank()) Text(author, fontSize = 14.sp, color = p.muted,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            T(source, 12, color = p.muted)
+            action()
+        }
+    }
+}
+
+@Composable
+fun SearchScreen(s: S, subject: String? = null) {
+    val filter = if (subject == null) s.filter else s.browseFilter
+    val setFilter: (String) -> Unit = { if (subject == null) s.filter = it else s.browseFilter = it }
+    val p = LocalPal.current
+    var history by remember { mutableStateOf(s.data.history.entries()) }
+    var editingHistory by remember { mutableStateOf<String?>(null) }
+    var clearHistory by remember { mutableStateOf(false) }
+    var showSources by remember { mutableStateOf(false) }
+    var googlePreview by remember { mutableStateOf<BookDiscovery?>(null) }
+    googlePreview?.let { book -> GoogleBookDialog(book) { googlePreview = null } }
+    LaunchedEffect(Unit) {
+        s.data.history.initialize(s.data.backend.library.recent())
+        history = s.data.history.entries()
+    }
     var voiceError by remember { mutableStateOf("") }
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { s.query = it.take(150) }
     }
-    val query = s.query.trim()
-    val mode = if (s.searchCategory) SearchMode.CATEGORY else SearchMode.TITLE_OR_AUTHOR
+    val query = subject ?: s.query.trim()
+    val mode = if (subject != null || s.searchCategory) SearchMode.CATEGORY else SearchMode.TITLE_OR_AUTHOR
     var attempt by remember(query, mode) { mutableIntStateOf(0) }
-    var remote by remember(query, mode) { mutableStateOf(emptyList<Book>()) }
+    var remote by remember(query, mode, attempt) { mutableStateOf(emptyList<Book>()) }
+    var discoveries by remember(query, mode, attempt) { mutableStateOf(emptyList<BookDiscovery>()) }
+    var archiveMore by remember(query, mode, attempt) { mutableStateOf(false) }
     var status by remember(query, mode, attempt) { mutableStateOf("") }
     var retryAvailable by remember(query, mode, attempt) { mutableStateOf(false) }
     var searching by remember(query, mode, attempt) { mutableStateOf(query.isNotBlank()) }
@@ -903,10 +1063,12 @@ fun SearchScreen(s: S) {
                     s.register(matches)
                 }
                 status = "Searching…"
-                delay(180)
-                s.data.backend.search(query, mode) { partial ->
+                if (attempt == 0 && subject == null) delay(900)
+                s.data.history.add("${mode.name}:$query")
+                history = s.data.history.entries()
+                s.data.backend.search(query, mode, force = attempt > 0, onDiscoveries = { discoveries = it }) { partial ->
                     s.register(partial)
-                    remote = (remote + partial.map { it.displayBook() }).distinctBy { s.offer(it).key }
+                    remote = (partial.map { it.displayBook() } + remote).distinctBy { s.offer(it).key }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -918,11 +1080,12 @@ fun SearchScreen(s: S) {
             }
             s.register(response.books)
             remote = response.books.map { it.displayBook() }
-            status = when {
-                response.cachedAt != null -> "Showing saved search results."
-                response.failedSources.isNotEmpty() -> "Some online catalogs could not be reached."
-                else -> ""
-            }
+            discoveries = response.discoveries
+            archiveMore = response.archiveHasMore
+            status = buildList {
+                if (response.cachedAt != null) add("Showing saved search results.")
+                addAll(response.failedSources)
+            }.joinToString("\n")
             retryAvailable = response.failedSources.isNotEmpty()
             searching = false
         }
@@ -931,104 +1094,259 @@ fun SearchScreen(s: S) {
     val savedMatches by remember(s, query, mode) {
         derivedStateOf {
             if (mode == SearchMode.TITLE_OR_AUTHOR && query.isNotBlank())
-                s.known.filter { CatalogPolicy.searchTermsMatch(query, "${it.title} ${it.author}") }
+                s.known.filter { book ->
+                    val offer = s.offer(book)
+                    CatalogPolicy.activeSource(offer.source) &&
+                        (offer.source != "archive" || s.data.records.any { it.key == offer.key && it.status == "ready" }) &&
+                        CatalogPolicy.searchTermsMatch(query, "${book.title} ${book.author}")
+                }
             else emptyList()
         }
     }
-    val res = (remote + local.map { it.displayBook() } + savedMatches).distinctBy { s.offer(it).key }
-        .filter { s.filter == "All" || it.fmt == s.filter }
-    Column(Modifier.fillMaxSize().background(p.bg).padding(horizontal = 16.dp)) {
+    var requested by remember(query, mode, attempt) { mutableIntStateOf(1) }
+    var completed by remember(query, mode, attempt) { mutableIntStateOf(1) }
+    var hasMore by remember(query, mode, attempt, archiveMore) { mutableStateOf(archiveMore) }
+    var extraError by remember(query, mode, attempt) { mutableStateOf("") }
+    var extra by remember(query, mode, attempt) { mutableStateOf(emptyList<Book>()) }
+    LaunchedEffect(query, mode, attempt, requested) {
+        if (requested > completed) {
+            try {
+                val (found, more) = s.data.backend.archivePage(query, mode, requested)
+                s.register(found)
+                extra = extra + found.map { it.displayBook() }
+                completed = requested
+                hasMore = more
+                extraError = ""
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { requested = completed; extraError = "Internet Archive could not load this page. Try again." }
+        }
+    }
+    val pending = searching || requested != completed
+    var showUnavailable by remember(query, mode, filter, attempt) { mutableStateOf(false) }
+    val readyKeys = s.data.records.filter { it.status == "ready" }.map { it.key }.toSet()
+    val isAvailable: (Book) -> Boolean = { book ->
+        val offer = s.offer(book)
+        offer.canDownload || offer.key in readyKeys
+    }
+    val res = (remote + extra + local.map { it.displayBook() } + savedMatches).distinctBy { s.offer(it).key }
+        .filter { filter == "All" || it.fmt == filter }
+        .let { results -> rankSearchResults(results, query,
+            group = { searchGroup(it.fmt, isAvailable(it)) }, title = { it.title }, author = { it.author }) }
+    val shownDiscoveries = if (filter == "All") discoveries
+        .let { rankSearchResults(it, query, group = { if (it.embeddable) 2 else 3 }, title = { book -> book.title }, author = { book -> book.author }) } else emptyList()
+    val sections = searchSections(res, pending, showUnavailable, isAvailable)
+    val discoverySections = searchSections(shownDiscoveries, pending, showUnavailable) { it.embeddable }
+    // Defer previews too, so they never precede a later-arriving downloadable file.
+    val previews = if (pending) emptyList() else discoverySections.available
+    val unavailableCount = sections.unavailableCount + discoverySections.unavailableCount
+    if (showSources) {
+        androidx.compose.material3.AlertDialog(onDismissRequest = { showSources = false }, containerColor = p.card,
+            title = { T("Catalog status", 20, FontWeight.Bold) },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                T(listOf(status, extraError).filter { it.isNotBlank() }.joinToString("\n").ifBlank { "All available sources are ready." }, 14, color = p.muted)
+                T(SelectedCatalogs.status, 13, color = p.muted)
+            } },
+            confirmButton = { if (retryAvailable || extraError.isNotBlank()) CompactAction("Retry") { showSources = false; if (extraError.isNotBlank()) { extraError = ""; requested = completed + 1 } else attempt++ } else CompactAction("Done") { showSources = false } },
+            dismissButton = { if (retryAvailable || extraError.isNotBlank()) CompactAction("Close") { showSources = false } })
+    }
+    editingHistory?.let { entry ->
+        var draft by remember(entry) { mutableStateOf(entry.substringAfter(':')) }
+        androidx.compose.material3.AlertDialog(onDismissRequest = { editingHistory = null }, containerColor = p.card,
+            title = { T("Edit search", 20, FontWeight.Bold) },
+            text = { androidx.compose.material3.OutlinedTextField(draft, { draft = it.take(150) }, singleLine = true, label = { T("Search term", 14) }) },
+            confirmButton = { CompactAction("Save", enabled = draft.isNotBlank()) { s.data.history.rename(entry, draft); history = s.data.history.entries(); editingHistory = null } },
+            dismissButton = { CompactAction("Cancel") { editingHistory = null } })
+    }
+    if (clearHistory) androidx.compose.material3.AlertDialog(onDismissRequest = { clearHistory = false }, containerColor = p.card,
+        title = { T("Clear search history?", 20, FontWeight.Bold) }, text = { T("Saved books and search results will not be deleted.", 14) },
+        confirmButton = { CompactAction("Clear") { s.data.history.clear(); history = emptyList(); clearHistory = false } },
+        dismissButton = { CompactAction("Cancel") { clearHistory = false } })
+    Column(Modifier.fillMaxSize().background(p.bg).padding(horizontal = SpacingPage)) {
         Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             ActionIconButton(NavIcon.Back, "Navigate back", p.text, onClick = { s.back() })
             Spacer(Modifier.width(12.dp))
-            T("Search", 24, FontWeight.Bold)
+            T(subject ?: "Search", 24, FontWeight.Bold, mod = Modifier.weight(1f))
+            if (query.isNotBlank()) ActionIconButton(NavIcon.Info, "Catalog status", p.muted, onClick = { showSources = true })
         }
-        Row(Modifier.fillMaxWidth().shadow(2.dp, ShapeCard).clip(ShapeCard).background(p.card).padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            AppIcon(NavIcon.Search, p.muted, Modifier.size(24.dp)); Spacer(Modifier.width(12.dp))
-            BasicTextField(
-                value = s.query,
-                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
-                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { focusManager.clearFocus() }),
-                onValueChange = { s.query = it.take(150) },
-                singleLine = true,
-                textStyle = TextStyle(fontSize = 18.sp, color = p.text),
-                cursorBrush = SolidColor(p.text),
-                modifier = Modifier.weight(1f).onFocusChanged { focused = it.isFocused }.semantics { contentDescription = "Search books by title, author, or subject" },
-                decorationBox = { inner -> Box { inner(); if (s.query.isBlank()) T("Search books, authors, subjects", 18, color = p.muted) } }
-            )
-            androidx.compose.material3.IconButton(onClick = {
-                voiceError = ""
-                try {
-                    voice.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                        .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM))
-                } catch (_: android.content.ActivityNotFoundException) {
-                    voiceError = "Voice search is unavailable on this device."
+        if (subject == null) {
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(ShapeControl).background(p.card)
+                .border(1.dp, p.outline, ShapeControl).padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                AppIcon(NavIcon.Search, p.muted, Modifier.size(24.dp)); Spacer(Modifier.width(8.dp))
+                BasicTextField(
+                    value = s.query,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                    onValueChange = { s.query = it.take(150) },
+                    singleLine = true,
+                    textStyle = TextStyle(fontSize = 16.sp, color = p.text),
+                    cursorBrush = SolidColor(p.text),
+                    modifier = Modifier.weight(1f).semantics { contentDescription = "Search books by title, author, or subject" },
+                    decorationBox = { inner -> Box(contentAlignment = Alignment.CenterStart) {
+                        if (s.query.isEmpty()) Text("Search books, authors, subjects", fontSize = 16.sp,
+                            color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        inner()
+                    } }
+                )
+                if (s.query.isNotEmpty()) androidx.compose.material3.IconButton(
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = "Clear search" },
+                    onClick = { s.query = "" }) {
+                    Canvas(Modifier.size(24.dp)) {
+                        drawLine(p.accent, Offset(size.width * .28f, size.height * .28f), Offset(size.width * .72f, size.height * .72f), 2.dp.toPx())
+                        drawLine(p.accent, Offset(size.width * .72f, size.height * .28f), Offset(size.width * .28f, size.height * .72f), 2.dp.toPx())
+                    }
                 }
-            }) {
-                androidx.compose.foundation.Canvas(Modifier.size(24.dp).semantics { contentDescription = "Voice search" }) {
-                    val w = size.width
-                    drawRoundRect(p.accent, Offset(w*.38f,w*.08f), Size(w*.24f,w*.51f), androidx.compose.ui.geometry.CornerRadius(w*.12f))
-                    drawArc(p.accent,0f,180f,false,Offset(w*.22f,w*.25f),Size(w*.56f,w*.49f),style=Stroke(w*.08f))
-                    drawLine(p.accent,Offset(w*.5f,w*.73f),Offset(w*.5f,w*.9f),w*.08f)
-                    drawLine(p.accent,Offset(w*.34f,w*.9f),Offset(w*.66f,w*.9f),w*.08f)
+                androidx.compose.material3.IconButton(modifier = Modifier.size(48.dp).semantics { contentDescription = "Voice search" }, onClick = {
+                    voiceError = ""
+                    try {
+                        voice.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        voiceError = "Voice search is unavailable on this device."
+                    }
+                }) {
+                    androidx.compose.foundation.Canvas(Modifier.size(24.dp)) {
+                        val w = size.width
+                        drawRoundRect(p.accent, Offset(w*.38f,w*.08f), Size(w*.24f,w*.51f), androidx.compose.ui.geometry.CornerRadius(w*.12f))
+                        drawArc(p.accent,0f,180f,false,Offset(w*.22f,w*.25f),Size(w*.56f,w*.49f),style=Stroke(w*.08f))
+                        drawLine(p.accent,Offset(w*.5f,w*.73f),Offset(w*.5f,w*.9f),w*.08f)
+                        drawLine(p.accent,Offset(w*.34f,w*.9f),Offset(w*.66f,w*.9f),w*.08f)
+                    }
                 }
             }
         }
+        Spacer(Modifier.height(12.dp))
         val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-        LaunchedEffect(query, mode, s.filter) { listState.scrollToItem(0) }
-        LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(vertical = 12.dp)) {
+        LaunchedEffect(query, mode, filter) { listState.scrollToItem(0) }
+        LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item(key = "search-options") {
-                Column {
-                    if (focused && s.query.isEmpty()) {
-                        val recent by produceState<List<String>>(emptyList()) { value = s.data.backend.library.recent() }
-                        recent.take(4).forEach { entry -> Btn(entry.substringAfter(':')) { s.searchCategory = entry.startsWith("CATEGORY:"); s.query = entry.substringAfter(':') } }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (subject == null) {
+                        SearchFilterRow("Search by", listOf("Title or author", "Subject"),
+                            if (s.searchCategory) "Subject" else "Title or author") { s.searchCategory = it == "Subject" }
+                    }
+                    SearchFilterRow("Format", listOf("All", "PDF", "EPUB"), filter, setFilter)
+                    if (subject == null && query.isEmpty() && history.isNotEmpty()) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            T("Recent searches", 17, FontWeight.Bold, mod = Modifier.weight(1f))
+                            CompactAction("Clear all") { clearHistory = true }
+                        }
+                        Column(Modifier.fillMaxWidth().clip(ShapeControl).background(p.card).padding(horizontal = 12.dp)) {
+                            history.forEachIndexed { index, entry ->
+                                if (index > 0) androidx.compose.material3.HorizontalDivider(color = p.muted.copy(alpha = .18f))
+                                var menu by remember(entry) { mutableStateOf(false) }
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f).heightIn(min = 52.dp).clickable {
+                                        s.searchCategory = entry.startsWith("CATEGORY:"); s.query = entry.substringAfter(':'); focusManager.clearFocus()
+                                    }.padding(vertical = 8.dp), verticalArrangement = Arrangement.Center) {
+                                        Text(entry.substringAfter(':'), fontSize = 16.sp, color = p.text, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                        T(if (entry.startsWith("CATEGORY:")) "Subject" else "Title or author", 12, color = p.muted)
+                                    }
+                                    Box {
+                                        CompactAction("⋮", description = "Options for ${entry.substringAfter(':')}") { menu = true }
+                                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, modifier = Modifier.background(p.card)) {
+                                            DropdownMenuItem(text = { T("Edit", 15) }, onClick = { menu = false; editingHistory = entry })
+                                            DropdownMenuItem(text = { T("Remove", 15) }, onClick = { menu = false; s.data.history.remove(entry); history = s.data.history.entries() })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
                     }
                     if (voiceError.isNotBlank()) Foot(voiceError)
-                    Spacer(Modifier.height(16.dp))
-                    Chips(listOf("All", "EPUB", "PDF"), s.filter) { s.filter = it }
-                    Spacer(Modifier.height(12.dp))
-                    Chips(listOf("Title or author","Category"),if(s.searchCategory) "Category" else "Title or author") { s.searchCategory = it == "Category" }
                 }
             }
             if (query.isNotEmpty()) {
                 item(key = "search-status") {
                     Column {
-                        if (status.isNotEmpty()) Foot(status)
-                        if (retryAvailable) Btn("Retry online search") { attempt++ }
-                        Spacer(Modifier.height(16.dp))
-                        T(if (s.filter == "All") "${res.size} free & legal books" else "${res.size} ${s.filter} book${if (res.size > 1) "s" else ""}", 17, color = p.muted)
-                        Spacer(Modifier.height(12.dp))
-                        if (res.isEmpty() && searching) {
-                            Foot("Looking for matching books online…")
-                        } else if (res.isEmpty()) {
+                        val count = sections.available.size
+                        T("$count available book${if (count != 1) "s" else ""}${if (pending) " so far" else ""}", 15, color = p.muted)
+                        Spacer(Modifier.height(8.dp))
+                        if (pending) {
+                            Foot("Looking for downloadable books…")
+                        } else if (res.isEmpty() && shownDiscoveries.isEmpty()) {
                             Card(bg = p.card) {
-                                T("No matching books", 20, FontWeight.Bold)
-                                Spacer(Modifier.height(6.dp))
-                                T(if (retryAvailable) "Try a saved catalog title such as Dracula or Think Python, or retry online."
-                                    else "Try another title, author, or format.", 16, color = p.muted)
-                                if (query.isNotBlank() || s.filter != "All") {
-                                    Spacer(Modifier.height(12.dp))
-                                    Btn("Clear search and filters") { s.query = ""; s.filter = "All" }
-                                }
+                                T("No matching books", 18, FontWeight.Bold)
+                                Spacer(Modifier.height(4.dp))
+                                T(if (retryAvailable) "Some online sources are unavailable. Try another title or check catalog status."
+                                    else "Try another title, author, or format.", 14, color = p.muted)
+                                Spacer(Modifier.height(4.dp))
+                                if (subject == null) CompactAction("Clear search and filters") { s.query = ""; setFilter("All"); s.searchCategory = false }
+                                else if (filter != "All") CompactAction("Show all formats") { setFilter("All") }
+                                else CompactAction("Retry") { attempt++ }
                             }
+                        } else if (count == 0) {
+                            Foot(if (retryAvailable || extraError.isNotBlank())
+                                "No downloadable books found yet. Some sources could not be reached."
+                                else if (hasMore) "No downloadable books on this page. Load more results to continue."
+                                else "No downloadable books found. Try another title or format.")
                         }
                     }
                 }
-                items(res, key = { s.offer(it).key }) { b ->
-                    Card(Modifier.padding(bottom = 14.dp), onClick = { s.sel = b; s.page = 0; s.go(Route.Details) }) {
-                        Row {
-                            Cover(b, Modifier.width(68.dp).height(100.dp), 11)
-                            Spacer(Modifier.width(16.dp))
-                            Column(Modifier.weight(1f)) {
-                                T(b.title, 20, FontWeight.Bold); T(b.author, 17, color = p.muted)
-                                T("${b.fmt} · ${b.mb}", 16, FontWeight.SemiBold, p.accent)
-                                T(b.source, 14, color = p.muted); T(s.offer(b).rights, 14, color = p.muted)
+                items(sections.available, key = { s.offer(it).key }) { b ->
+                    val offer = s.offer(b)
+                    val ready = s.data.records.any { it.key == offer.key && it.status == "ready" }
+                    val details = { s.sel = b; s.page = 0; s.go(Route.Details) }
+                    SearchBookCard(b.title, b.author, b.source, cover = {
+                        Cover(b, Modifier.width(68.dp).height(100.dp), 11)
+                    }, onDetails = details) {
+                        if (ready) CompactAction("Open book") { s.openBook(b) }
+                        else if (offer.canDownload) CompactAction("Download ${b.fmt}") { s.download(b) }
+                        else { if (offer.source != "archive") T("Rights not verified", 13, color = p.muted); T("Download unavailable", 14, color = p.muted) }
+                    }
+                }
+                if (hasMore && !searching) item(key = "archive-more") {
+                    CompactAction(if (requested == completed) "More from Internet Archive" else "Loading more…", enabled = requested == completed) { requested++ }
+                }
+                if (previews.isNotEmpty()) {
+                    items(previews, key = { "discovery:${it.id}" }) { book ->
+                        SearchBookCard(book.title, book.author, "Google Books", cover = {
+                            Box(Modifier.width(68.dp).height(100.dp).clip(RoundedCornerShape(12.dp)).background(p.accentSurface),
+                                contentAlignment = Alignment.Center) {
+                                AppIcon(NavIcon.Library, p.accent, Modifier.size(28.dp))
+                                book.coverUrl?.let { image -> coil.compose.AsyncImage(model = image,
+                                    contentDescription = null, modifier = Modifier.matchParentSize(),
+                                    contentScale = androidx.compose.ui.layout.ContentScale.Crop) }
                             }
+                        }, onDetails = { googlePreview = book }) {
+                            T("Download rights not verified", 13, color = p.muted)
+                            if (book.embeddable) CompactAction("Preview") { googlePreview = book }
+                            else T("Download unavailable", 14, color = p.muted)
                         }
                     }
                 }
-                item { Foot("Project Gutenberg, Internet Archive and Green Tea Press") }
+                if (unavailableCount > 0) item(key = "unavailable-toggle") {
+                    CompactAction(if (showUnavailable) "Hide unavailable books ($unavailableCount)"
+                        else "Show unavailable books ($unavailableCount)") { showUnavailable = !showUnavailable }
+                }
+                items(discoverySections.unavailable, key = { "discovery:${it.id}" }) { book ->
+                    SearchBookCard(book.title, book.author, "Google Books", cover = {
+                        Box(Modifier.width(68.dp).height(100.dp).clip(RoundedCornerShape(12.dp)).background(p.accentSurface),
+                            contentAlignment = Alignment.Center) {
+                            AppIcon(NavIcon.Library, p.accent, Modifier.size(28.dp))
+                            book.coverUrl?.let { image -> coil.compose.AsyncImage(model = image,
+                                contentDescription = null, modifier = Modifier.matchParentSize(),
+                                contentScale = androidx.compose.ui.layout.ContentScale.Crop) }
+                        }
+                    }, onDetails = { googlePreview = book }) {
+                        T("Download unavailable", 14, color = p.muted)
+                    }
+                }
+                items(sections.unavailable, key = { s.offer(it).key }) { b ->
+                    val offer = s.offer(b)
+                    val ready = s.data.records.any { it.key == offer.key && it.status == "ready" }
+                    val details = { s.sel = b; s.page = 0; s.go(Route.Details) }
+                    SearchBookCard(b.title, b.author, b.source, cover = {
+                        Cover(b, Modifier.width(68.dp).height(100.dp), 11)
+                    }, onDetails = details) {
+                        if (ready) CompactAction("Open book") { s.openBook(b) }
+                        else if (offer.canDownload) CompactAction("Download ${b.fmt}") { s.download(b) }
+                        else { if (offer.source != "archive") T("Rights not verified", 13, color = p.muted); T("Download unavailable", 14, color = p.muted) }
+                    }
+                }
+                item { Foot("Gutendex · Internet Archive · OpenStax · Standard Ebooks (limited)") }
             }
         }
     }
@@ -1038,10 +1356,15 @@ fun SearchScreen(s: S) {
 fun DetailsScreen(s: S) = Page(s, "Book details") {
     val p = LocalPal.current; val b = s.sel
     Row {
-        Cover(b, Modifier.width(118.dp).height(170.dp), 18)
+        Cover(b, Modifier.fillMaxWidth(0.30f).widthIn(max = 118.dp).aspectRatio(0.70f), 18)
         Spacer(Modifier.width(18.dp))
         Column {
-            T("FREE & LEGAL", 13, FontWeight.Bold, p.accent)
+            T(when {
+                s.offer(b).source == "archive" && s.offer(b).rightsEvidence == "archive-public-file-v1" -> "PUBLIC FILE ACCESS"
+                s.offer(b).source == "archive" && !s.offer(b).canDownload -> "DOWNLOAD UNAVAILABLE"
+                s.offer(b).canDownload -> "SOURCE RIGHTS CHECKED"
+                else -> "RIGHTS NOT VERIFIED"
+            }, 13, FontWeight.Bold, p.accent)
             T(b.title, 28, FontWeight.Bold); T(b.author, 18, color = p.muted)
             Spacer(Modifier.height(6.dp)); T("${b.fmt} · ${b.mb}", 17, FontWeight.Bold, p.accent)
         }
@@ -1051,21 +1374,20 @@ fun DetailsScreen(s: S) = Page(s, "Book details") {
     T(b.about, 18)
     Spacer(Modifier.height(24.dp))
     Card {
-        T("TRUSTED SOURCE", 12, FontWeight.Bold, p.muted)
+        T("BOOK SOURCE", 12, FontWeight.Bold, p.muted)
         T(b.source, 18, FontWeight.Medium)
         T(s.offer(b).rights, 14, color = p.muted)
     }
     Spacer(Modifier.height(16.dp))
     val ready = s.data.records.any { it.key == s.offer(b).key && it.status == "ready" }
-    Btn(if (ready) "Open book" else "Download free", primary = true) {
-        if (ready) s.openBook(b) else s.download(b)
-    }
+    if (ready || s.offer(b).canDownload) {
+        Btn(if (ready) "Open book" else "Download ${b.fmt}", primary = true) {
+            if (ready) s.openBook(b) else s.download(b)
+        }
+    } else Foot(if (s.offer(b).source == "archive") "Source access restricted · Download unavailable" else "Rights not verified · Download unavailable")
+    
     Spacer(Modifier.height(10.dp))
-    Btn("Add to collection") {
-        s.pendingCollectionBook = b
-        s.collectionFeedback = null
-        s.goTab(Route.Collections)
-    }
+    Btn("Add to collection") { s.requestCollection(b) }
 }
 
 @Composable
@@ -1073,14 +1395,23 @@ fun DownloadsScreen(s: S) = Page(s, "Downloads", root = true) {
     if (s.data.error.isNotEmpty()) Foot(s.data.error)
     val queue = s.data.records.filter { it.status != "ready" }
     if (queue.isEmpty()) Foot("No active downloads.")
+    val available = remember(s.data.records) { s.data.backend.storageSpace() }
+    if (available != null) {
+        T("Available storage: ${formatStorageBytes(available)}", 14, color = LocalPal.current.muted)
+        if (available < 16L * 1024 * 1024 && queue.any { it.status != "failed" }) Foot("Phone storage is low. Free space to avoid interrupted downloads.")
+        Spacer(Modifier.height(8.dp))
+    }
     queue.forEach { record ->
         Card(Modifier.padding(bottom = 12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             T(record.title, 20, FontWeight.Bold)
             T(record.error ?: record.status.replaceFirstChar { it.uppercase() }, 16)
+            T(formatStorageBytes(record.receivedBytes) + (record.totalBytes?.takeIf { it > 0 }?.let { " / ${formatStorageBytes(it)}" } ?: " downloaded"), 14, color = LocalPal.current.muted)
             record.totalBytes?.takeIf { it > 0 }?.let { Progress((record.receivedBytes.toFloat() / it).coerceIn(0f, 1f)) }
             val book = s.known.firstOrNull { s.offer(it).key == record.key }
             if (record.status in setOf("failed", "queued", "waiting") && book != null) {
-                Btn("Retry") { s.download(book, retry = true) }
+                if (s.offer(book).canDownload) Btn("Retry") { s.download(book, retry = true) }
+                else Foot(if (s.offer(book).source == "archive") "Source access restricted · Download unavailable" else "Rights not verified · Download unavailable")
             }
             Btn(if (record.status == "failed") "Dismiss" else "Cancel") {
                 s.scope.launch {
@@ -1089,26 +1420,83 @@ fun DownloadsScreen(s: S) = Page(s, "Downloads", root = true) {
                 }
             }
         }
+        }
     }
 }
 
 @Composable
-fun LibraryScreen(s: S) = Page(
-    s,
-    "My library",
-    root = true,
-    titleSize = 36,
-    titleFamily = FontFamily.Serif,
-    contentTopSpacing = 0.dp
-) {
-    val p = LocalPal.current
-    T("Good books, no connection needed.", 17, color = p.muted)
-    Spacer(Modifier.height(24.dp))
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        T("Your downloaded books", 22, FontWeight.Bold, mod = Modifier.weight(1f))
-        T("${s.downloadedBooks.size} ${if (s.downloadedBooks.size == 1) "book" else "books"}", 14, FontWeight.SemiBold, p.accent)
+private fun LibraryPreview(s: S, book: Book, removeLabel: String = "Delete from library",
+    remove: (() -> Unit)? = null) {
+    val record = s.data.records.firstOrNull { it.key == s.offer(book).key && it.status == "ready" }
+    key(record?.path, s.offer(book).key) {
+        val manual = record?.let { needsManualPreview(it) } == true
+        var requested by remember(record?.path) { mutableStateOf(false) }
+        val excerpt by produceState<String?>(null, record?.path, requested) {
+            if (record != null && (!manual || requested)) value = withContext(Dispatchers.IO) {
+                try { bookWork {
+                    val file = File(record.path)
+                    val text = if (record.format == "pdf") pdfText(s.data.context, file, 0, 512)
+                        else EpubSpine.paths(file).take(4).asSequence().map {
+                            android.text.Html.fromHtml(EpubSpine.chapter(file,it), android.text.Html.FROM_HTML_MODE_COMPACT).toString()
+                        }.firstOrNull { it.trim().length >= 16 }.orEmpty()
+                    text.replace(Regex("\\s+"), " ").trim().take(200)
+                } } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { "" } catch (_: OutOfMemoryError) { "" }
+            }
+        }
+        val p = LocalPal.current
+        val bookKey = s.offer(book).key
+        var menuOpen by remember { mutableStateOf(false) }
+        Column(
+            Modifier.fillMaxWidth().testTag("library-card-$bookKey")
+                .shadow(1.dp, ShapeControl).clip(ShapeControl).background(p.card)
+                .border(1.dp, p.outline, ShapeControl)
+                .clickable(role = Role.Button) { s.openBook(book) }
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
+                Cover(book, Modifier.width(64.dp).height(90.dp), 11, allowLargePreview = requested)
+                Column(Modifier.weight(1f).padding(vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(book.title, fontSize = 16.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold,
+                        color = p.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (book.author.isNotBlank()) Text(book.author, fontSize = 14.sp, lineHeight = 18.sp,
+                        color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(listOfNotNull(book.fmt, record?.let { formatStorageBytes(it.receivedBytes) }).joinToString(" · "),
+                        fontSize = 12.sp, lineHeight = 16.sp, color = p.muted)
+                }
+                Box {
+                    androidx.compose.material3.IconButton(
+                        onClick = { menuOpen = true },
+                        modifier = Modifier.size(48.dp).semantics { contentDescription = "Book options for ${book.title}" }
+                    ) { Text("⋮", color = p.muted, fontSize = 24.sp) }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(text = { Text("Add to collection", color = p.text) },
+                            onClick = { menuOpen = false; s.requestCollection(book) })
+                        if (remove != null) DropdownMenuItem(text = { Text(removeLabel, color = p.error) },
+                            onClick = { menuOpen = false; remove() })
+                    }
+                }
+            }
+            if (!excerpt.isNullOrBlank()) {
+                Text(excerpt.orEmpty(), modifier = Modifier.fillMaxWidth().testTag("library-excerpt-$bookKey"),
+                    fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, color = p.muted)
+            }
+            if (manual && !requested) androidx.compose.material3.TextButton(
+                onClick = { requested = true },
+                modifier = Modifier.heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) { Text("Load preview", color = p.accent, fontSize = 13.sp, lineHeight = 18.sp) }
+            if (manual && requested && excerpt == null) T("Loading preview…", 13, color = p.muted)
+            if (manual && requested && excerpt == "") T("Text preview unavailable. Open the book to read it.", 13, color = p.muted)
+        }
     }
-    Spacer(Modifier.height(12.dp))
+}
+
+@Composable
+fun LibraryScreen(s: S) {
+    val p = LocalPal.current
     var pendingDelete by remember { mutableStateOf<Book?>(null) }
     pendingDelete?.let { book ->
         androidx.compose.material3.AlertDialog(onDismissRequest = { pendingDelete = null },
@@ -1117,87 +1505,94 @@ fun LibraryScreen(s: S) = Page(
                 pendingDelete = null
                 s.scope.launch {
                     try { s.data.backend.removeDownload(s.offer(book).key); s.data.refresh() }
+                    catch (e: CancellationException) { throw e }
                     catch (e: Exception) { s.data.error = e.message ?: "Could not remove book." }
                 }
             }) { Text("Delete") } },
             dismissButton = { androidx.compose.material3.TextButton(onClick = { pendingDelete = null }) { Text("Cancel") } })
     }
-    if (s.data.error.isNotEmpty()) Foot(s.data.error)
-    if (s.downloadedBooks.isNotEmpty()) {
-        s.downloadedBooks.forEach { downloaded ->
-            Card(
-                Modifier.padding(bottom = 12.dp),
-                onClick = {
-                    s.openBook(downloaded)
-                }
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Cover(downloaded, Modifier.width(56.dp).height(74.dp), 9)
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        T(downloaded.title, 16, FontWeight.SemiBold)
-                        T("${downloaded.author} · ${downloaded.fmt}", 14, color = p.muted)
-                        Spacer(Modifier.height(4.dp))
-                        T("✓ Available offline", 13, FontWeight.Medium, p.accent)
-                        Btn("Delete from library") { pendingDelete = downloaded }
-                    }
-                }
+    LazyColumn(Modifier.fillMaxSize().background(p.bg),
+        contentPadding = PaddingValues(start = SpacingPage, end = SpacingPage, top = 12.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                T("My library", 32, FontWeight.Bold, mod = Modifier.weight(1f), family = FontFamily.Serif)
+                ActionIconButton(NavIcon.Settings, "Settings", p.accent, { s.go(Route.Settings) })
             }
+            T("Good books, no connection needed.", 15, color = p.muted)
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                T("Your downloaded books", 18, FontWeight.Bold, mod = Modifier.weight(1f))
+                T("${s.downloadedBooks.size} ${if (s.downloadedBooks.size == 1) "book" else "books"}", 14, FontWeight.SemiBold, p.accent)
+            }
+            if (s.data.error.isNotEmpty()) Foot(s.data.error)
+            if (s.downloadedBooks.isEmpty()) T("No books downloaded yet.", 15, color = p.muted)
         }
-    } else {
-        T("No books downloaded yet.", 15, color = p.muted, mod = Modifier.padding(vertical = 8.dp))
+        items(s.downloadedBooks, key = { s.offer(it).key }) { downloaded ->
+            LibraryPreview(s, downloaded) { pendingDelete = downloaded }
+        }
     }
 }
 
 @Composable
 fun ReaderScreen(s: S) {
     val appPalette = LocalPal.current
-    val bg = when (s.readTheme) {
-        "Dark" -> Color(0xFF171815)
-        "Light" -> Color.White
-        else -> Color(0xFFFBF6EA)
-    }
-    val fg = if (s.readTheme == "Dark") Color(0xFFD2D0C7) else Color(0xFF2B2A24)
+    val bg = appPalette.bg
+    val fg = appPalette.text
     val file = s.data.records.find { it.key == s.offer(s.sel).key && it.status == "ready" }?.let { File(it.path) }
     var error by remember(file) { mutableStateOf("") }
     val pdf = s.sel.fmt.equals("PDF", true)
-    val readerPages by produceState<List<String>>(emptyList(), file) {
+    var openRetry by remember(file) { mutableIntStateOf(0) }
+    val readerPages by produceState<List<String>>(emptyList(), file, openRetry) {
+        error = ""
+        value = emptyList()
         if (file == null) error = "Download this book to start reading."
         else try {
             value = withContext(Dispatchers.IO) {
-                if (pdf) List(withPdf(file) { it.pageCount }) { "" } else EpubSpine.paths(file)
+                bookWork { if (pdf) java.util.Collections.nCopies(withPdf(file) { it.pageCount.also { n -> require(n > 0) { "This PDF has no readable pages." } } }, "") else EpubSpine.paths(file) }
             }
-        } catch (e: Exception) { error = e.message ?: "This book could not be opened." }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { error = e.message ?: "This book could not be opened." }
+        catch (_: OutOfMemoryError) { error = "This book needs more available memory to open." }
     }
     if (readerPages.isEmpty()) {
-        Page(s, s.sel.title) { T(error.ifBlank { "Opening book…" }, 18) }
+        Page(s, s.sel.title) {
+            T(error.ifBlank { "Opening book…" }, 18)
+            if (error.isNotBlank() && file != null) Btn("Retry opening book") { openRetry++ }
+        }
         return
     }
     val current = s.page.coerceIn(readerPages.indices)
     LaunchedEffect(file, readerPages.size) { if (s.page != current) s.turnPage(current) }
-    var showMarks by remember { mutableStateOf(false) }
+    val marks = remember(file) { ReaderBookmarks(s, s.offer(s.sel).key, pdf) }
+    LaunchedEffect(marks) { marks.load() }
+    var showMarks by remember(file) { mutableStateOf(false) }
+    if (showMarks) BookmarkSheet(marks, readerPages.size, current, { showMarks = false }) { n -> s.turnPage(n); showMarks = false }
     val speech = remember { ReaderSpeech(s.data.context) }
     DisposableEffect(speech) { onDispose { speech.close() } }
     var continuous by remember(file) { mutableStateOf(false) }
-    val htmlCache = remember(file) { android.util.LruCache<Int, String>(3) }
-    val bitmapCache = remember(file) { android.util.LruCache<Int, android.graphics.Bitmap>(2) }
+    val htmlCache = remember(file) { object : android.util.LruCache<Int, String>(2 * 1024 * 1024) {
+        override fun sizeOf(key: Int, value: String) = value.length * 2 + 64
+    } }
+    val bitmapCache = remember(file) { object : android.util.LruCache<Int, android.graphics.Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: Int, value: android.graphics.Bitmap) = value.allocationByteCount
+    } }
+    DisposableEffect(file) { onDispose { htmlCache.evictAll(); bitmapCache.evictAll() } }
     var html by remember(file, current) { mutableStateOf(htmlCache.get(current)) }
     var bitmap by remember(file, current) { mutableStateOf(bitmapCache.get(current)) }
-    LaunchedEffect(file, current) {
+    var pageRetry by remember(file, current) { mutableIntStateOf(0) }
+    LaunchedEffect(file, current, pageRetry) {
         error = ""
         if (file == null) return@LaunchedEffect
-        for (n in current..minOf(current + 1, readerPages.lastIndex)) {
-            try {
-                if (pdf) {
-                    val value = bitmapCache.get(n) ?: withContext(Dispatchers.IO) { pdfPage(file, n) }.also { bitmapCache.put(n, it) }
-                    if (n == current) bitmap = value
-                } else {
-                    val value = htmlCache.get(n) ?: withContext(Dispatchers.IO) { EpubSpine.chapter(file, readerPages[n]) }.also { htmlCache.put(n, it) }
-                    if (n == current) html = value
-                }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { if (n == current) { error = "Could not display this page."; continuous = false } }
-        }
+        try {
+            if (pdf) {
+                bitmap = bitmapCache.get(current) ?: withContext(Dispatchers.IO) { bookWork { pdfPage(file, current) } }.also { bitmapCache.put(current, it) }
+            } else {
+                html = htmlCache.get(current) ?: withContext(Dispatchers.IO) { bookWork { EpubSpine.chapter(file, readerPages[current]) } }.also { htmlCache.put(current, it) }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { error = e.message ?: "Could not display this page."; continuous = false }
+        catch (_: OutOfMemoryError) { bitmapCache.evictAll(); htmlCache.evictAll(); error = "Not enough memory for this section. Try again."; continuous = false }
     }
     LaunchedEffect(current, continuous, html, speech.ready, speech.failed) {
         speech.stop()
@@ -1205,8 +1600,8 @@ fun ReaderScreen(s: S) {
         if (!continuous || !speech.ready || file == null || (!pdf && html == null)) return@LaunchedEffect
         try {
             val text = withContext(Dispatchers.IO) {
-                if (pdf) pdfText(s.data.context,file,current)
-                else android.text.Html.fromHtml(html.orEmpty(), android.text.Html.FROM_HTML_MODE_COMPACT).toString()
+                bookWork { if (pdf) pdfText(s.data.context,file,current)
+                else android.text.Html.fromHtml(html.orEmpty(), android.text.Html.FROM_HTML_MODE_COMPACT).toString() }
             }
             if (text.replace("\uFFFC", "").isBlank() && current < readerPages.lastIndex) {
                 s.turnPage(current + 1)
@@ -1220,6 +1615,7 @@ fun ReaderScreen(s: S) {
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { continuous = false; speech.feedback = "This page could not be read aloud." }
+        catch (_: OutOfMemoryError) { continuous = false; speech.feedback = "Not enough memory to read this page aloud." }
     }
     val readerFonts = remember {
         listOf(
@@ -1243,16 +1639,8 @@ fun ReaderScreen(s: S) {
                 .fillMaxWidth()
                 .padding(horizontal = SpacingPage, vertical = 8.dp)
         ) {
-            val readerBackBg = when (s.readTheme) {
-                "Dark" -> Color(0xFF232520)
-                "Light" -> Color(0xFFF5F5F0)
-                else -> Color(0xFFFFFBF2)
-            }
-            val readerBackBorder = when (s.readTheme) {
-                "Dark" -> Color(0xFF3E4239)
-                "Light" -> Color(0xFFD7E0DA)
-                else -> Color(0xFFD9CEBB)
-            }
+            val readerBackBg = appPalette.card
+            val readerBackBorder = appPalette.outline
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -1267,19 +1655,19 @@ fun ReaderScreen(s: S) {
                     circleBorder = readerBackBorder
                 )
                 Spacer(Modifier.width(12.dp))
-                T(s.sel.title, 22, FontWeight.Bold, fg, Modifier.weight(1f))
+                Text(s.sel.title, Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                    color = fg, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                BookmarkQuickAction(marks, current)
+                ActionIconButton(NavIcon.Library, "Bookmarks (${marks.rows.size})", appPalette.accent, { showMarks = true }, outlinedCircle = false)
             }
-            Spacer(Modifier.height(3.dp))
-            Btn(if (showMarks) "Hide bookmarks" else "Bookmarks (${s.bookmarkedPages.size})") { showMarks = !showMarks }
-            if (showMarks) Row(Modifier.horizontalScroll(rememberScrollState())) {
-                s.bookmarkedPages.mapNotNull { it.substringAfterLast(':').toIntOrNull() }.sorted().forEach { n ->
-                    Btn("Page ${n+1}",fillWidth=false) { s.turnPage(n.coerceIn(readerPages.indices)); showMarks=false }
-                }
-            }
+            if (marks.error.isNotEmpty() && !showMarks) Foot(marks.error)
+            if (s.data.error.isNotEmpty()) Foot(s.data.error)
+            Spacer(Modifier.height(4.dp))
             T(if (pdf) "PDF page" else "EPUB chapter", 14, color = fg.copy(alpha = 0.76f))
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
 
-            if (error.isNotBlank()) Foot(error)
+            if (error.isNotBlank()) { Foot(error); Btn("Retry page") { pageRetry++ } }
+            else if ((pdf && bitmap == null) || (!pdf && html == null)) T("Loading…", 15, color = appPalette.muted)
             if (pdf) {
                 key(current) {
                     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
@@ -1287,7 +1675,7 @@ fun ReaderScreen(s: S) {
                     }
                 }
             } else if (file != null && html != null) {
-                EpubView(file, readerPages[current], html.orEmpty(), s, Modifier.weight(1f).fillMaxWidth())
+                key(file) { EpubView(file, readerPages[current], html.orEmpty(), s, Modifier.weight(1f).fillMaxWidth()) }
             }
         }
 
@@ -1298,7 +1686,7 @@ fun ReaderScreen(s: S) {
                 .shadow(10.dp, dockShape)
                 .clip(dockShape)
                 .background(appPalette.card)
-                .padding(horizontal = 18.dp, vertical = 14.dp)
+                .padding(horizontal = SpacingPage, vertical = 8.dp)
         ) {
         if (s.readerControlsExpanded) {
             Column(Modifier.fillMaxWidth().heightIn(max = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp * 0.38f)
@@ -1436,109 +1824,12 @@ fun ReaderScreen(s: S) {
                         }
                     }
                 }
-                Spacer(Modifier.height(14.dp))
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    val themeOptions = listOf(
-                        Triple("Light", Color.White, TextLight),
-                        Triple("Sepia", Color(0xFFEBD2A4), Color(0xFF2B2A24)),
-                        Triple("Dark", Color(0xFF1C221E), Color(0xFFF2F5F3))
-                    )
-                    themeOptions.forEach { (themeName, swatchBg, swatchText) ->
-                        val selected = s.readTheme == themeName
-                        Column(
-                            Modifier
-                                .weight(1f)
-                                .shadow(1.dp, ShapeControl)
-                                .clip(ShapeControl)
-                                .background(appPalette.card)
-                                .border(
-                                    width = if (selected) 2.dp else 1.dp,
-                                    color = if (selected) appPalette.accent else appPalette.outline,
-                                    shape = ShapeControl
-                                )
-                                .clickable(interactionSource = null, indication = null, role = Role.Tab) {
-                                    s.readTheme = themeName
-                                }
-                                .semantics {
-                                    contentDescription = "$themeName reading theme${if (selected) ", selected" else ""}"
-                                }
-                                .padding(horizontal = 8.dp, vertical = 12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Box(
-                                Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(swatchBg)
-                                    .then(
-                                        if (themeName == "Light") Modifier.border(1.dp, Color(0xFFD7E0DA), RoundedCornerShape(10.dp))
-                                        else Modifier
-                                    )
-                                    .padding(horizontal = 14.dp, vertical = 5.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                T("Aa", 15, FontWeight.SemiBold, swatchText, family = FontFamily.Serif)
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            T(
-                                themeName,
-                                14,
-                                if (selected) FontWeight.Bold else FontWeight.SemiBold,
-                                if (selected) appPalette.accent else appPalette.text
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(14.dp))
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    val bookmarkKey = "${s.offer(s.sel).key}:$current"
-                    val bookmarked = bookmarkKey in s.bookmarkedPages
-                    val bookmarkBg = if (bookmarked) appPalette.accent else appPalette.card
-                    val bookmarkFg = if (bookmarked) appPalette.accentContent else appPalette.text
-                    Row(
-                        Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(CircleShape)
-                            .background(bookmarkBg)
-                            .then(
-                                if (!bookmarked) Modifier.border(1.dp, appPalette.outline, CircleShape)
-                                else Modifier
-                            )
-                            .clickable(role = Role.Button) {
-                                val key = s.offer(s.sel).key
-                                s.scope.launch {
-                                    val dao = s.data.backend.library
-                                    if (bookmarked) {
-                                        dao.bookmarks(key).filter { it.locator == current.toString() }.forEach { dao.deleteBookmark(it.id) }
-                                        s.bookmarkedPages.remove(bookmarkKey)
-                                    } else {
-                                        dao.addBookmark(Bookmark(bookKey = key, locator = current.toString(), label = "Page ${current + 1}"))
-                                        if (bookmarkKey !in s.bookmarkedPages) s.bookmarkedPages.add(bookmarkKey)
-                                    }
-                                }
-                            }
-                            .semantics {
-                                contentDescription = if (bookmarked) "Saved bookmark" else "Bookmark page"
-                            }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        AppIcon(
-                            if (bookmarked) NavIcon.Check else NavIcon.Bookmark,
-                            bookmarkFg,
-                            Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        T(if (bookmarked) "Saved" else "Bookmark", 15, FontWeight.SemiBold, bookmarkFg)
-                    }
-
+                Spacer(Modifier.height(12.dp))
+                T("Appearance · shared with the app", 14, FontWeight.SemiBold, appPalette.muted)
+                Spacer(Modifier.height(6.dp))
+                Chips(listOf("System", "Light", "Sepia", "Dark"), s.theme) { s.theme = it }
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth()) {
                     val aloudActive = continuous
                     val aloudBg = if (aloudActive) appPalette.accent else appPalette.card
                     val aloudFg = if (aloudActive) appPalette.accentContent else appPalette.text
@@ -1616,7 +1907,7 @@ fun ReaderScreen(s: S) {
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(8.dp))
         val canPrev = current > 0
         val canNext = current < readerPages.lastIndex
         Row(
@@ -1634,8 +1925,8 @@ fun ReaderScreen(s: S) {
                 s.turnPage(maxOf(0, current - 1))
             }
 
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                T("Page ${current + 1} of ${readerPages.size}", 14, FontWeight.SemiBold, appPalette.text)
+            Column(Modifier.weight(1.25f).padding(horizontal = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                T("${if (pdf) "Page" else "Chapter"} ${current + 1} of ${readerPages.size}", 14, FontWeight.SemiBold, appPalette.text, align = TextAlign.Center)
                 Spacer(Modifier.height(6.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1690,7 +1981,8 @@ fun CollectionsScreen(s: S) = Page(
         T("Add ${pendingBook.title} to a collection", 20, FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         T("Choose a shelf, or create a new one.", 16, color = p.muted)
-        Spacer(Modifier.height(14.dp))
+        CompactAction("Cancel adding book") { s.pendingCollectionBook = null }
+        Spacer(Modifier.height(12.dp))
     }
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Row(
@@ -1725,7 +2017,7 @@ fun CollectionsScreen(s: S) = Page(
                     Modifier.size(64.dp).clip(CircleShape).background(p.accentSurface),
                     contentAlignment = Alignment.Center
                 ) { AppIcon(NavIcon.Collections, p.accent, Modifier.size(30.dp)) }
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(16.dp))
                 T("No collections yet", 24, FontWeight.Bold, mod = Modifier.fillMaxWidth(), align = TextAlign.Center)
                 Spacer(Modifier.height(8.dp))
                 T(
@@ -1804,21 +2096,23 @@ fun CollectionsScreen(s: S) = Page(
             }
 
             if (pendingBook != null) {
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(12.dp))
                 val alreadyAdded = collection.books.any { s.sameEdition(it, pendingBook) }
                 Btn(
                     if (alreadyAdded) "Already in this collection" else "Add book here",
                     primary = true,
                     enabled = !alreadyAdded,
                     onClick = {
-                        collection.books.add(pendingBook)
-                        s.collectionFeedback = "${pendingBook.title} added to ${collection.name}."
+                        if (collection.books.none { s.sameEdition(it, pendingBook) }) {
+                            collection.books.add(pendingBook)
+                            s.collectionFeedback = "${pendingBook.title} added to ${collection.name}."
+                        }
                         s.pendingCollectionBook = null
                     }
                 )
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
             val manageInteraction = remember { MutableInteractionSource() }
             val managePressed by manageInteraction.collectIsPressedAsState()
             Row(
@@ -1897,10 +2191,10 @@ fun NewColScreen(s: S) = Page(s, "New collection") {
             decorationBox = { inner -> Box { inner(); if (s.colDescription.isBlank()) T("e.g., Books for weekend reading", 16, color = p.muted) } }
         )
     }
-    Spacer(Modifier.height(18.dp))
+    Spacer(Modifier.height(16.dp))
     Note(
         "A small shelf, a shared adventure.",
-        if (s.pendingCollectionBook == null) "Choose any name you like. You can add featured books after creating the collection."
+        if (s.pendingCollectionBook == null) "Choose any name you like. You can search and add downloaded or catalog books after creating the collection."
         else "${s.pendingCollectionBook!!.title} will be added to this new collection."
     )
     Spacer(Modifier.height(20.dp))
@@ -1957,15 +2251,19 @@ fun EditColScreen(s: S) {
         return
     }
     var editName by remember(collection.id) { mutableStateOf(collection.name) }
-    val present = collection.books.map { s.offer(it).let { b -> b.source to b.editionId } }.toSet()
-    val available = s.known.filterNot { s.offer(it).let { b -> (b.source to b.editionId) in present } }
     Column(Modifier.fillMaxSize().background(p.bg).padding(horizontal = SpacingPage)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             ActionIconButton(NavIcon.Back, "Navigate back", p.text, onClick = { s.back() }, outlinedCircle = true)
             Spacer(Modifier.width(12.dp))
-            T("Edit collection", 24, FontWeight.Bold)
+            Text(collection.name, fontSize = 24.sp, fontWeight = FontWeight.Bold, color = p.text,
+                modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(vertical = 12.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            T("${collection.books.size} ${if (collection.books.size == 1) "book" else "books"}", 15, color = p.muted, mod = Modifier.weight(1f))
+            CompactAction("+ Add books", description = "Add books to collection") { s.go(Route.AddColBooks) }
+        }
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item(key = "collection-details") {
                 Column {
                     T("Collection name", 16, FontWeight.Bold)
@@ -1994,64 +2292,25 @@ fun EditColScreen(s: S) {
                     Spacer(Modifier.height(12.dp))
                 }
             }
+            if (collection.books.isEmpty()) item(key = "collection-empty") {
+                Foot("No books in this collection yet. Tap Add books to get started.")
+            }
             items(collection.books, key = { "member-${s.offer(it).key}" }) { book ->
-                Card(Modifier.padding(bottom = 14.dp)) {
-                    Row {
-                        Cover(book, Modifier.width(66.dp).height(88.dp), 10); Spacer(Modifier.width(16.dp))
-                        Column {
-                            T(book.title, 20, FontWeight.Bold)
-                            T(book.author, 16, color = p.muted)
-                            T("${s.offer(book).rights} · ${book.fmt}", 14, color = p.accent)
-                            Spacer(Modifier.height(8.dp))
-                            Btn(
-                                "Remove book",
-                                tint = p.error,
-                                backgroundColor = p.card,
-                                pressedColor = p.error,
-                                textColor = p.error,
-                                pressedTextColor = Color.White,
-                                outlineColor = p.error,
-                                mod = Modifier.widthIn(min = 100.dp, max = 120.dp),
-                                fillWidth = false,
-                                contentAlignment = Alignment.Center,
-                                contentPadding = 8.dp,
-                                contentVerticalPadding = 6.dp,
-                                minHeight = 40.dp,
-                                textSize = 13
-                            ) { collection.books.remove(book) }
-                        }
+                val current = s.known.firstOrNull { s.offer(it).key == s.offer(book).key } ?: book
+                val downloaded = s.data.records.any { it.key == s.offer(book).key && it.status == "ready" }
+                    || s.downloadedBooks.any { s.offer(it).key == s.offer(book).key }
+                if (downloaded) {
+                    LibraryPreview(s, current, removeLabel = "Remove from collection") {
+                        collection.books.remove(book)
                     }
-                }
-            }
-            item(key = "catalog-heading") {
-                Column {
-                    T("Add a catalog book", 20, FontWeight.Bold)
-                    Spacer(Modifier.height(8.dp))
-                    if (available.isEmpty()) T(if (s.known.isEmpty()) "Search for a book to add it here." else "All known editions are already in this collection.", 15, color = p.muted)
-                }
-            }
-            items(available, key = { "catalog-${s.offer(it).key}" }) { book ->
-                Card(Modifier.padding(bottom = 10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        AppIcon(NavIcon.Library, p.muted, Modifier.size(20.dp))
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            T(book.title, 15, FontWeight.SemiBold)
-                            T("${book.author} · ${book.fmt}", 12, color = p.muted)
-                        }
-                        Btn(
-                            "Add",
-                            tint = p.accent,
-                            backgroundColor = p.card,
-                            outlineColor = p.accent,
-                            mod = Modifier.widthIn(min = 58.dp, max = 68.dp),
-                            fillWidth = false,
-                            contentAlignment = Alignment.Center,
-                            contentPadding = 10.dp,
-                            contentVerticalPadding = 6.dp,
-                            minHeight = 40.dp,
-                            textSize = 14
-                        ) { collection.books.add(book) }
+                } else {
+                    // Catalog-only members remain supported. Do not pretend a file is saved locally.
+                    SearchBookCard(current.title, current.author, "${current.fmt} · ${current.source}",
+                        cover = { Cover(current, Modifier.width(68.dp).height(100.dp), 11) },
+                        onDetails = { s.sel = current; s.page = 0; s.go(Route.Details) }) {
+                        T("Not downloaded", 13, color = p.muted)
+                        CompactAction("Book details") { s.sel = current; s.page = 0; s.go(Route.Details) }
+                        CompactAction("Remove from collection") { collection.books.remove(book) }
                     }
                 }
             }
@@ -2118,6 +2377,104 @@ fun EditColScreen(s: S) {
 }
 
 @Composable
+fun AddCollectionBooksScreen(s: S) {
+    val p = LocalPal.current
+    val collection = s.activeCollection
+    if (collection == null) {
+        Page(s, "Add books to collection") {
+            Note("No collection selected", "Choose or create a collection first.")
+            Btn("Back to collections") { s.goTab(Route.Collections) }
+        }
+        return
+    }
+    var query by remember(collection.id) { mutableStateOf("") }
+    var showCatalog by remember(collection.id) { mutableStateOf(false) }
+    var selected by remember(collection.id) { mutableStateOf(emptySet<Pair<String, String>>()) }
+    val present = collection.books.map(s::collectionKey).toSet()
+    val downloaded = s.downloadedBooks.toList()
+    val savedKeys = downloaded.map(s::collectionKey).toSet()
+    // Preserve the old catalog-only collection workflow, but use downloaded books by default.
+    val catalog = s.known.filterNot { s.collectionKey(it) in savedKeys }
+    val candidates = downloaded + catalog
+    val additions = collectionAdditions(collection.books, candidates, selected, s::collectionKey)
+    val matches = collectionMatches(if (showCatalog) catalog else downloaded, query,
+        s::collectionKey, { it.title }, { it.author })
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(query, showCatalog) { listState.scrollToItem(0) }
+    Column(Modifier.fillMaxSize().background(p.bg).padding(horizontal = SpacingPage)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ActionIconButton(NavIcon.Back, "Navigate back", p.text, onClick = { s.back() }, outlinedCircle = true)
+            Text("Add books to collection", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = p.text,
+                modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Text(collection.name, color = p.muted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(ShapeControl).background(p.card)
+            .border(1.dp, p.outline, ShapeControl).padding(start = 12.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppIcon(NavIcon.Search, p.accent, Modifier.size(22.dp))
+            BasicTextField(value = query, onValueChange = { query = it.take(160) }, singleLine = true,
+                textStyle = TextStyle(fontSize = 16.sp, color = p.text), cursorBrush = SolidColor(p.accent),
+                modifier = Modifier.weight(1f).testTag("collection-book-search")
+                    .semantics { contentDescription = "Search collection books" },
+                decorationBox = { inner -> Box {
+                    if (query.isEmpty()) Text(if (showCatalog) "Search catalog books..." else "Search downloaded books...",
+                        fontSize = 15.sp, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    inner()
+                } })
+            if (query.isNotEmpty()) androidx.compose.material3.IconButton(onClick = { query = "" },
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Clear collection search" }) {
+                Text("×", fontSize = 24.sp, color = p.accent)
+            } else Spacer(Modifier.width(4.dp))
+        }
+        Spacer(Modifier.height(8.dp))
+        SearchFilterRow("Books", listOf("Downloaded", "Catalog"), if (showCatalog) "Catalog" else "Downloaded") {
+            showCatalog = it == "Catalog"
+        }
+        Spacer(Modifier.height(8.dp))
+        T("${additions.size} selected", 14, FontWeight.SemiBold, p.accent)
+        Spacer(Modifier.height(8.dp))
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState,
+            contentPadding = PaddingValues(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (matches.isEmpty()) item(key = "empty-picker") {
+                Foot(if (query.isNotBlank()) "No matching books. Try another title or author."
+                    else if (showCatalog) "No additional catalog books. Search the main catalog to discover more."
+                    else "No downloaded books yet. Download a book or switch to Catalog.")
+            }
+            items(matches, key = { "catalog-${s.offer(it).key}" }) { book ->
+                val id = s.collectionKey(book)
+                val alreadyAdded = id in present
+                val checked = alreadyAdded || id in selected
+                SearchBookCard(book.title, book.author,
+                    "${book.fmt} · ${if (showCatalog) book.source else "Downloaded"}",
+                    cover = { Cover(book, Modifier.width(68.dp).height(100.dp), 11) },
+                    onDetails = { if (!alreadyAdded) selected = toggleCollectionSelection(selected, id) },
+                    modifier = Modifier.testTag("collection-picker-${s.offer(book).key}").semantics {
+                        stateDescription = if (alreadyAdded) "Already in collection" else if (checked) "Selected" else "Not selected"
+                    }) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (alreadyAdded) "Already in collection" else if (checked) "Selected" else "Select book",
+                            color = if (alreadyAdded) p.muted else p.accent, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        androidx.compose.material3.Checkbox(checked = checked,
+                            enabled = !alreadyAdded, onCheckedChange = { value ->
+                                if (!alreadyAdded) selected = if (value) selected + id else selected - id
+                            }, modifier = Modifier.size(48.dp).semantics { contentDescription = "Select ${book.title}" })
+                    }
+                }
+            }
+        }
+        Btn("Add selected books (${additions.size})", primary = true, enabled = additions.isNotEmpty(),
+            contentAlignment = Alignment.Center, mod = Modifier.padding(vertical = 8.dp)) {
+            // Re-check membership at commit, and never copy or delete a book file.
+            val newBooks = collectionAdditions(collection.books, candidates, selected, s::collectionKey)
+            collection.books.addAll(newBooks)
+            s.back()
+        }
+    }
+}
+
+@Composable
 fun ShareScreen(s: S) = Page(s, "Share collection") {
     val p = LocalPal.current
     val collection = s.activeCollection
@@ -2127,7 +2484,7 @@ fun ShareScreen(s: S) = Page(s, "Share collection") {
         return@Page
     }
     T("Pass on a good read.", 28, FontWeight.Bold); Spacer(Modifier.height(10.dp))
-    T(collection.name, 20, FontWeight.SemiBold, p.accent); Spacer(Modifier.height(14.dp))
+    T(collection.name, 20, FontWeight.SemiBold, p.accent); Spacer(Modifier.height(12.dp))
     Card {
         T("IN THIS COLLECTION", 12, FontWeight.Bold, p.muted); Spacer(Modifier.height(8.dp))
         collection.books.forEach { T(it.title, 18, mod = Modifier.padding(vertical = 5.dp)) }
@@ -2153,7 +2510,7 @@ fun ShareScreen(s: S) = Page(s, "Share collection") {
             }
         }
     }
-    Spacer(Modifier.height(14.dp))
+    Spacer(Modifier.height(12.dp))
     Card(onClick = { s.go(Route.Nearby) }) {
         Row {
             AppIcon(NavIcon.Nearby, p.accent, Modifier.size(30.dp)); Spacer(Modifier.width(24.dp))
@@ -2236,17 +2593,21 @@ fun SettingsScreen(s: S) = Page(
         Spacer(Modifier.height(12.dp))
         T("EPUB text size · ${s.size} sp", 17)
         androidx.compose.material3.Slider(value = s.size.toFloat(), onValueChange = { s.size = it.toInt() }, valueRange = 12f..30f, steps = 17)
+        Spacer(Modifier.height(8.dp))
         T("Read-aloud speed", 17)
+        Spacer(Modifier.height(8.dp))
         Chips(listOf("0.75×","1×","1.25×"), when (s.speechRate) { 0.75f -> "0.75×"; 1.25f -> "1.25×"; else -> "1×" }) { s.speechRate = it.removeSuffix("×").toFloat() }
         Spacer(Modifier.height(16.dp))
         T("EPUB line spacing", 17)
+        Spacer(Modifier.height(8.dp))
         Chips(listOf("Standard", "Wider"), if (s.lineSpacing > 1.3f) "Wider" else "Standard") { s.lineSpacing = if (it == "Wider") 1.7f else 1.3f }
     }
     Spacer(Modifier.height(16.dp))
     Card {
         T("Appearance", 22, FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
-        Chips(listOf("Light","Sepia","Dark"), s.theme) { s.theme = it }
+        Chips(listOf("System","Light","Sepia","Dark"), s.theme) { s.theme = it }
+        T("The app and reader always use the same theme.", 14, color = LocalPal.current.muted)
         Spacer(Modifier.height(16.dp))
         ToggleRow("High contrast","Stronger text and surfaces",s.contrast) { s.contrast = it }
         Spacer(Modifier.height(12.dp))
@@ -2257,10 +2618,17 @@ fun SettingsScreen(s: S) = Page(
         T("Downloads and access", 22, FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
         ToggleRow("Wi-Fi-only downloads","Save mobile data",s.wifi) { s.wifi = it }
+        val storage = remember(s.data.records) { s.data.backend.storageSpace() }
+        Spacer(Modifier.height(12.dp))
+        T("Book storage", 16, FontWeight.SemiBold)
+        T("Downloaded: ${formatStorageBytes(s.data.records.filter { it.status == "ready" }.sumOf { it.receivedBytes })}", 14)
+        T("Available download storage: ${storage?.let { formatStorageBytes(it) } ?: "Unavailable"}", 14, color = LocalPal.current.muted)
         Spacer(Modifier.height(16.dp))
         val activity = generateSequence(LocalContext.current) { (it as? android.content.ContextWrapper)?.baseContext }.filterIsInstance<MainActivity>().firstOrNull()
         if (activity != null) Btn(if (activity.lockEnabled) "Disable library lock" else "Lock library with device credential") { activity.authenticate(true) }
         Spacer(Modifier.height(12.dp))
         Btn("Receive nearby books") { s.activeCollectionId = null; s.go(Route.Nearby) }
     }
+
 }
+

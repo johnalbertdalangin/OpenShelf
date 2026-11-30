@@ -1,17 +1,21 @@
 package openshelf
 
 import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.font.FontWeight
 import kotlinx.coroutines.CancellationException
 import ph.edu.openshelf.data.*
 
 @Composable
 fun PreviewScreen(s: S) = Page(s,"Shared reading list") {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
     val preview = s.preview
     if (preview == null) {
         Foot(s.previewError.ifBlank { "This link could not be read." })
         Btn("Back") { s.back() }
-        return@Page
+        return@Column
     }
     T(preview.name,24,FontWeight.Bold)
     var resolving by remember { mutableStateOf(true) }
@@ -46,5 +50,6 @@ fun PreviewScreen(s: S) = Page(s,"Shared reading list") {
         if (matching == null) s.collections.add(ShelfCollection(s.nextCollectionId++,preview.name,"",members.toMutableStateList()))
         else for (book in members) if (matching.books.none { s.sameEdition(it, book) }) matching.books.add(book)
         saved = true
+    }
     }
 }

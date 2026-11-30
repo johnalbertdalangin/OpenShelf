@@ -11,9 +11,14 @@ import androidx.compose.animation.core.tween
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -23,9 +28,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
@@ -71,7 +75,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        incoming = intent.dataString
+        incoming = intent.dataString ?: intent.getCharSequenceExtra(android.content.Intent.EXTRA_TEXT)?.toString()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,7 +83,7 @@ class MainActivity : ComponentActivity() {
         lockEnabled = authPrefs.getBoolean("enabled",false)
         protectRecents()
         locked = lockEnabled
-        incoming = intent.dataString
+        incoming = intent.dataString ?: intent.getCharSequenceExtra(android.content.Intent.EXTRA_TEXT)?.toString()
         enableEdgeToEdge()
         val motionEnabled = systemAnimationsEnabled(this)
         setContent {
@@ -110,16 +114,14 @@ class MainActivity : ComponentActivity() {
                         Modifier.fillMaxSize().background(Color(0xFFF5F5F0)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = "OpenShelf",
-                            color = Color(0xFF146B57),
-                            fontSize = 36.sp,
-                            fontFamily = FontFamily.Serif,
-                            fontWeight = FontWeight.Bold
+                        Image(
+                            painter = painterResource(R.drawable.openshelf_logo),
+                            contentDescription = "OpenShelf",
+                            modifier = Modifier.padding(horizontal = 24.dp).widthIn(max = 300.dp).fillMaxWidth().height(150.dp)
                         )
                     }
                 } else {
-                    OpenShelfApp(incoming) { incoming = null; intent.data = null }
+                    OpenShelfApp(incoming) { incoming = null; intent.data = null; intent.removeExtra(android.content.Intent.EXTRA_TEXT) }
                 }
             }
         }
