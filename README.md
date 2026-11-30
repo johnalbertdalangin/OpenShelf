@@ -35,7 +35,6 @@ The project aims to help students and general readers discover reading materials
 | Search history | Revisit, edit, remove, or clear recent searches. |
 | Appearance | Choose Light, Dark, Sepia, or System mode with synchronized app and reader themes. |
 | Nearby Sharing | Transfer eligible books between compatible devices, subject to redistribution and file verification checks. |
-| Library lock | Optionally protect the library using Android device credentials. |
 
 ## Book Sources
 
