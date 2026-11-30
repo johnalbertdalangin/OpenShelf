@@ -24,6 +24,15 @@ data class BookOffer(
     val canShare: Boolean get() = CatalogPolicy.canShare(source, editionId, format, url, rights, rightsEvidence, sourceSha1)
 }
 
+/** Offline and live discovery share one edition-specific download policy. */
+fun reviewedGutenbergOffer(id: String, title: String, author: String, url: String, publicDomain: Boolean): BookOffer {
+    val approved = CatalogPolicy.reviewedGutenbergUrl(id)
+    return if (publicDomain && approved.isNotEmpty() && GutenbergDownload.valid(id, url))
+        BookOffer("gutendex", id, title, author, "epub", approved, CatalogPolicy.CLASSIC_RIGHTS,
+            rightsEvidence = "gutenberg-reviewed-classic-v1")
+    else BookOffer("gutendex", id, title, author, "epub", "", "Rights not verified · Project Gutenberg")
+}
+
 interface Catalog {
     val name: String
     suspend fun search(query: String, mode: SearchMode): List<BookOffer>
@@ -66,11 +75,12 @@ class GutendexCatalog(
                     val url = formats.optString(mime)
                     if (!isTrustedUrl(url, setOf("www.gutenberg.org", "gutenberg.org"))) continue
                     val approval = approve(id, format, url) ?: continue
-                    add(BookOffer(name, id, book.getString("title"), author, format,
-                        url, if (book.opt("copyright") == false) approval.label else "Rights not verified"))
+                    val title = book.getString("title")
+                    if (format == "epub") add(reviewedGutenbergOffer(id, title, author, url, book.opt("copyright") == false))
+                    else add(BookOffer(name, id, title, author, format, "", approval.label))
                 }
             }
-        }
+        }.distinctBy(BookOffer::key)
     }
 
 }

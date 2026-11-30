@@ -18,9 +18,10 @@ fun PreviewScreen(s: S) = Page(s,"Shared reading list") {
         return@Column
     }
     T(preview.name,24,FontWeight.Bold)
-    var resolving by remember { mutableStateOf(true) }
-    var attempt by remember { mutableIntStateOf(0) }
-    LaunchedEffect(preview,attempt) {
+    var resolving by remember(preview) { mutableStateOf(true) }
+    var attempt by remember(preview) { mutableIntStateOf(0) }
+    LaunchedEffect(preview,attempt,s.collectionDownloads.activeId) {
+        if (s.collectionDownloads.activeId != null) { resolving = false; return@LaunchedEffect }
         resolving = true
         try {
             for (ref in preview.books) {
@@ -38,18 +39,32 @@ fun PreviewScreen(s: S) = Page(s,"Shared reading list") {
     val members = preview.books.mapNotNull { ref ->
         s.known.firstOrNull { s.offer(it).let { b -> b.source == ref.source && b.editionId == ref.editionId } }
     }
+    var savedId by remember(preview) { mutableStateOf<Int?>(null) }
+    fun saveList(): ShelfCollection {
+        val referenceOf: (Book) -> BookReference = { item -> s.offer(item).let { BookReference(it.source, it.editionId) } }
+        val allMembers = readingListMembers(preview.books, members, referenceOf) { ref ->
+            BookOffer(ref.source, ref.editionId, "Saved edition (${ref.editionId})", "", "", "",
+                "Catalog metadata unavailable").displayBook()
+        }
+        val matching = s.collections.find { it.id == savedId || it.name.equals(preview.name,true) }
+        val collection = matching ?: ShelfCollection(s.nextCollectionId++,preview.name,"",allMembers.toMutableStateList()).also { s.collections.add(it) }
+        if (matching != null) matching.books.addAll(missingReadingListMembers(matching.books, allMembers, referenceOf))
+        savedId = collection.id
+        return collection
+    }
+    Btn("Save & download books", primary = true, enabled = s.collectionDownloads.activeId == null) {
+        val collection = saveList()
+        s.collectionDownloads.start(s, collection, preview.books)
+    }
+    Btn(if (savedId != null) "Saved to collections" else "Save collection only", enabled = savedId == null) { saveList() }
+    savedId?.let { CollectionDownloadReport(s, it) }
+    Foot("Downloads require internet and source permission. Saving the reading list alone does not download the files.")
     preview.books.forEach { ref ->
         val item = members.find { s.offer(it).let { b -> b.source == ref.source && b.editionId == ref.editionId } }
         if (item == null) Foot("${ref.source} / ${ref.editionId} · " + if (resolving) "Looking up edition…" else "Unavailable")
         else Btn(item.title) { s.sel = item; s.go(Route.Details) }
     }
     if (!resolving && members.size < preview.books.size) Btn("Retry unavailable editions") { attempt++ }
-    var saved by remember(preview) { mutableStateOf(false) }
-    Btn(if (saved) "Saved to collections" else "Save available books",enabled = !saved && !resolving && members.isNotEmpty()) {
-        val matching = s.collections.find { it.name.equals(preview.name,true) }
-        if (matching == null) s.collections.add(ShelfCollection(s.nextCollectionId++,preview.name,"",members.toMutableStateList()))
-        else for (book in members) if (matching.books.none { s.sameEdition(it, book) }) matching.books.add(book)
-        saved = true
-    }
+    if (members.size < preview.books.size) Foot("Unresolved books stay in the saved collection. Open it online to look up their details later.")
     }
 }

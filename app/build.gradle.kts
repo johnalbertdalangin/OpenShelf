@@ -12,8 +12,8 @@ android {
         applicationId = "openshelf.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 24
-        versionName = "1.9.3-catalog.5"
+        versionCode = 27
+        versionName = "1.9.3-sharing.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {

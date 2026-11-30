@@ -33,7 +33,7 @@ internal class GutenbergIndex(private val context: Context) {
         val column = if (mode == SearchMode.CATEGORY) "subjects" else "names"
         val expression = words.joinToString(" ") { "\"$it*\"" }
         offers("""SELECT id,title,author,url FROM books JOIN terms ON books.id=terms.docid
-            WHERE $column MATCH ? ORDER BY title = ? COLLATE NOCASE DESC, id LIMIT 60""",
+            WHERE $column MATCH ? ORDER BY title = ? COLLATE NOCASE DESC, CASE WHEN id IN (1342,345,84,1661,98,2701) THEN 0 ELSE 1 END, id LIMIT 60""",
             arrayOf(expression, query))
     }
 
@@ -45,9 +45,8 @@ internal class GutenbergIndex(private val context: Context) {
         db.rawQuery(sql, args).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
-                    add(BookOffer("gutendex", cursor.getString(0), cursor.getString(1),
-                        cursor.getString(2), "epub", cursor.getString(3),
-                        "Project Gutenberg · Public domain in the US"))
+                    add(reviewedGutenbergOffer(cursor.getString(0), cursor.getString(1),
+                        cursor.getString(2), cursor.getString(3), true))
                 }
             }
         }

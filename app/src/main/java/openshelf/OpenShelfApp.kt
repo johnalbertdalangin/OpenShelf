@@ -163,6 +163,11 @@ class S(val data: ConnectedShelf, val scope: CoroutineScope) {
         for (item in offers) {
             val index = known.indexOfFirst { offer(it).key == item.key }
             if (index < 0) known.add(item.displayBook()) else known[index] = item.displayBook()
+            // Upgrade a previously imported offline reference once its real edition resolves.
+            for (collection in collections) {
+                val member = collection.books.indexOfFirst { old -> offer(old).let { it.source == item.source && it.editionId == item.editionId && it.format.isBlank() } }
+                if (member >= 0) collection.books[member] = item.displayBook()
+            }
         }
     }
     fun offer(b: Book) = b.offer ?: featuredOffers.first { it.title == b.title }
@@ -235,6 +240,7 @@ class S(val data: ConnectedShelf, val scope: CoroutineScope) {
     var showCollectionNameError by mutableStateOf(false)
     var collectionNameError by mutableStateOf("Enter a collection name to continue.")
     val collections = mutableStateListOf<ShelfCollection>()
+    internal val collectionDownloads = CollectionDownloads()
     var activeCollectionId by mutableStateOf<Int?>(null)
     var pendingCollectionCreationId by mutableStateOf<Int?>(null)
     var showDeleteCollectionConfirmation by mutableStateOf(false)
@@ -1131,7 +1137,8 @@ fun SearchScreen(s: S, subject: String? = null) {
     val res = (remote + extra + local.map { it.displayBook() } + savedMatches).distinctBy { s.offer(it).key }
         .filter { filter == "All" || it.fmt == filter }
         .let { results -> rankSearchResults(results, query,
-            group = { searchGroup(it.fmt, isAvailable(it)) }, title = { it.title }, author = { it.author }) }
+            group = { searchGroup(it.fmt, isAvailable(it)) }, title = { it.title }, author = { it.author },
+            source = { s.offer(it).source }) }
     val shownDiscoveries = if (filter == "All") discoveries
         .let { rankSearchResults(it, query, group = { if (it.embeddable) 2 else 3 }, title = { book -> book.title }, author = { book -> book.author }) } else emptyList()
     val sections = searchSections(res, pending, showUnavailable, isAvailable)
@@ -2250,6 +2257,23 @@ fun EditColScreen(s: S) {
         }
         return
     }
+    var lookupAttempt by remember(collection.id) { mutableIntStateOf(0) }
+    var resolvingMembers by remember(collection.id) { mutableStateOf(false) }
+    LaunchedEffect(collection.id, lookupAttempt) {
+        val pending = collection.books.filter { s.offer(it).format.isBlank() }.map(s::collectionKey)
+        resolvingMembers = pending.isNotEmpty()
+        try {
+            for ((source, id) in pending) {
+                try {
+                    val known = s.known.map(s::offer).filter { it.source == source && it.editionId == id }
+                    val local = localOffers.filter { it.source == source && it.editionId == id }
+                    val offers = known.ifEmpty { local }.ifEmpty { s.data.backend.resolve(BookReference(source, id)) }
+                    s.register(offers)
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { /* Keep the reference for the next attempt. */ }
+            }
+        } finally { resolvingMembers = false }
+    }
     var editName by remember(collection.id) { mutableStateOf(collection.name) }
     Column(Modifier.fillMaxSize().background(p.bg).padding(horizontal = SpacingPage)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -2292,6 +2316,10 @@ fun EditColScreen(s: S) {
                     Spacer(Modifier.height(12.dp))
                 }
             }
+            if (collection.books.any { s.offer(it).format.isBlank() }) item(key = "collection-pending") {
+                Foot(if (resolvingMembers) "Looking up saved book references…" else "Some book details are unavailable. Your entire collection is still saved.")
+                if (!resolvingMembers) Btn("Retry book details") { lookupAttempt++ }
+            }
             if (collection.books.isEmpty()) item(key = "collection-empty") {
                 Foot("No books in this collection yet. Tap Add books to get started.")
             }
@@ -2316,6 +2344,11 @@ fun EditColScreen(s: S) {
             }
             item(key = "collection-actions") {
                 Column {
+                    Btn("Download collection books", enabled = collection.books.isNotEmpty() && s.collectionDownloads.activeId == null) {
+                        val refs = collection.books.map { s.offer(it).let { b -> BookReference(b.source, b.editionId) } }
+                        s.collectionDownloads.start(s, collection, refs)
+                    }
+                    CollectionDownloadReport(s, collection.id)
                     Btn(
                         "Share collection",
                         tint = p.accent,
@@ -2516,7 +2549,7 @@ fun ShareScreen(s: S) = Page(s, "Share collection") {
             AppIcon(NavIcon.Nearby, p.accent, Modifier.size(30.dp)); Spacer(Modifier.width(24.dp))
             Column {
                 T("Nearby Sharing", 22, FontWeight.Bold)
-                T("Send eligible downloaded books directly to another phone.", 15, color = p.muted)
+                T("Send the entire reading list or eligible downloaded files to another phone.", 15, color = p.muted)
             }
         }
     }

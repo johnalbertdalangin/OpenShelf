@@ -6,15 +6,20 @@ import java.security.NoSuchAlgorithmException;
 
 /** Framing for a single Nearby stream. The length and digest apply to the file bytes only. */
 public final class TransferFrame {
-    public static final long MAX_BYTES = 64L * 1024 * 1024;
+    public static final long STORAGE_RESERVE = 16L * 1024 * 1024;
+
+    /** Use the actual destination capacity, not an arbitrary book size limit. */
+    public static boolean fits(long length, long available) {
+        return length > 0 && available > STORAGE_RESERVE && length <= available - STORAGE_RESERVE;
+    }
     private static final int MAGIC = 0x4f534631;
     public final String key;
     public final long length;
     private final byte[] digest;
 
     private TransferFrame(String key, long length, byte[] digest) throws IOException {
-        if (!key.matches("[a-z0-9_-]{1,30}:[A-Za-z0-9_.-]{1,80}:(pdf|epub)") ||
-                length < 1 || length > MAX_BYTES) throw new IOException("Unsupported book or size.");
+        if (!key.matches("[a-z0-9_-]{1,30}:[A-Za-z0-9_./-]{1,80}:(pdf|epub)") ||
+                length < 1) throw new IOException("Unsupported book or size.");
         this.key = key;
         this.length = length;
         this.digest = digest.clone();

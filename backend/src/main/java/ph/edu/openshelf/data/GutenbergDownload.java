@@ -10,7 +10,7 @@ public final class GutenbergDownload {
     private GutenbergDownload() {}
     private static final String BASE = "https://www.gutenberg.org";
     public static boolean valid(String id, String url) {
-        if (!id.matches("[1-9][0-9]{0,8}") || !CatalogPolicy.trustedUrl(url, Set.of("www.gutenberg.org", "gutenberg.org"))) return false;
+        if (!id.matches("[1-9][0-9]{0,8}") || !CatalogPolicy.trustedUrl(url, new java.util.HashSet<>(java.util.Arrays.asList("www.gutenberg.org", "gutenberg.org")))) return false;
         URI u = URI.create(url);
         if (u.getRawQuery() != null || u.getRawFragment() != null) return false;
         String p = u.getRawPath();

@@ -72,6 +72,7 @@ class OpenShelfBackend(
             } catch (e: Exception) {
                 gutenbergIndex.resolve(reference.editionId).ifEmpty { throw e }
             }
+            is OpenStaxCatalog -> catalog.resolve(reference.editionId)
             is ReviewedCatalog -> catalog.edition(reference.editionId)
             else -> emptyList()
         }.filter(::catalogEntry)
@@ -84,6 +85,14 @@ class OpenShelfBackend(
         val candidates = when (catalog) {
             is GoogleBooksCatalog -> catalog.resolve(reference.editionId)
             is ArchiveCatalog -> catalog.resolve(reference.editionId)
+            is GutendexCatalog -> try {
+                catalog.resolve(reference.editionId)
+            } catch (e: CancellationException) { throw e }
+            catch (e: java.io.IOException) {
+                if (e is CatalogHttpError && e.status !in 500..599 && e.status != 429) throw e
+                gutenbergIndex.resolve(reference.editionId)
+            }
+            is OpenStaxCatalog -> catalog.resolve(reference.editionId)
             is ReviewedCatalog -> catalog.edition(reference.editionId)
             else -> emptyList()
         }
@@ -92,40 +101,87 @@ class OpenShelfBackend(
         return candidate
     }
 
+    // Only evidence independently obtained on this phone is eligible for offline reuse.
+    // A failed or explicitly denied lookup must never become an approval from the peer.
+    private val shareProofs = app.getSharedPreferences("nearby-source-proofs-v1", Context.MODE_PRIVATE)
+    private val proofLifetime = 24L * 60 * 60 * 1000
+    private fun proofKey(key: String, suffix: String) = "$key:$suffix"
+    private fun proofFresh(key: String): Boolean {
+        val age = System.currentTimeMillis() - shareProofs.getLong(proofKey(key, "time"), 0L)
+        return age in 0..proofLifetime
+    }
+    private fun cachedShare(reference: BookReference, format: String): BookOffer? {
+        val key = "${reference.source}:${reference.editionId}:$format"
+        if (!proofFresh(key)) return null
+        val raw = shareProofs.getString(proofKey(key, "offer"), null) ?: return null
+        return runCatching { decode(raw).singleOrNull() }.getOrNull()
+            ?.takeIf { it.key == key && it.canShare && eligible(it) }
+    }
+    private fun clearShareProof(key: String) {
+        shareProofs.edit().remove(proofKey(key, "offer")).remove(proofKey(key, "time"))
+            .remove(proofKey(key, "digest")).apply()
+    }
     suspend fun resolveShare(reference: BookReference, format: String): BookOffer = withContext(Dispatchers.IO) {
-        val fresh = freshOffer(reference, format)
-        require(fresh != null && fresh.canShare && eligible(fresh)) { "Rights not verified for sharing this edition." }
+        val key = "${reference.source}:${reference.editionId}:$format"
+        val fresh = try { freshOffer(reference, format) }
+        catch (e: CancellationException) { throw e }
+        catch (e: java.io.IOException) {
+            if (e is CatalogHttpError && e.status !in 500..599 && e.status != 429) { clearShareProof(key); throw e }
+            return@withContext cachedShare(reference, format)
+                ?: throw java.io.IOException("Connect to the internet to verify this edition on this phone.", e)
+        }
+        if (fresh == null || !fresh.canShare || !eligible(fresh)) {
+            clearShareProof(key)
+            error("Rights not verified for sharing this edition. Share its reading-list reference instead.")
+        }
+        // Archive has an independent source checksum. Publisher proofs are recorded only
+        // after independently comparing the actual official file (below).
+        if (fresh.source == "archive") {
+            shareProofs.edit().putString(proofKey(key, "offer"), encode(listOf(fresh)))
+                .putLong(proofKey(key, "time"), System.currentTimeMillis()).apply()
+        }
         fresh
     }
 
-    private fun sha256(input: java.io.InputStream, limit: Long): ByteArray {
+    private fun sha256(input: java.io.InputStream, expectedLength: Long): ByteArray {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(65536)
         var size = 0L
         while (true) {
             val n = input.read(buffer)
             if (n < 0) break
+            require(n.toLong() <= expectedLength - size) { "Source file size does not match." }
             size += n
-            require(size <= limit) { "File exceeds the sharing limit." }
             digest.update(buffer, 0, n)
         }
+        require(size == expectedLength) { "Source file size does not match." }
         return digest.digest()
     }
 
     private fun matchesSharingSource(file: File, book: BookOffer): Boolean {
-        if (!book.canShare || !supportedFile(file, book.format)) return false
+        if (!book.canShare || !supportedFile(file, book.format) || file.length() <= 0) return false
         if (book.source == "archive") return book.sourceSha1 != null && matchesSource(file, book)
-        // The publisher provides no checksum. Compare with the exact approved PDF independently on both phones.
-        val limit = 64L * 1024 * 1024
-        if (file.length() !in 1..limit) return false
-        val local = file.inputStream().use { sha256(it, limit) }
+        val key = book.key
+        val local = file.inputStream().use { sha256(it, file.length()) }
+        val hex = local.joinToString("") { "%02x".format(it) }
+        // Reuse a recent digest only if independently acquired on this device and tied to
+        // the exact URL, license and edition. Never trust the sender's frame digest for rights.
+        val cached = cachedShare(BookReference(book.source, book.editionId), book.format)
+        if (cached != null && cached.url == book.url && cached.rights == book.rights &&
+            cached.rightsEvidence == book.rightsEvidence && shareProofs.getString(proofKey(key, "digest"), "") == hex) return true
         val connection = java.net.URL(book.url).openConnection() as javax.net.ssl.HttpsURLConnection
         connection.instanceFollowRedirects = false
         connection.connectTimeout = 15000
         connection.readTimeout = 30000
         return try {
-            if (connection.responseCode != 200) false
-            else connection.inputStream.use { java.security.MessageDigest.isEqual(local, sha256(it, limit)) }
+            val verified = connection.responseCode == 200 && connection.inputStream.use {
+                java.security.MessageDigest.isEqual(local, sha256(it, file.length()))
+            }
+            if (verified) shareProofs.edit().putString(proofKey(key, "offer"), encode(listOf(book)))
+                .putString(proofKey(key, "digest"), hex).putLong(proofKey(key, "time"), System.currentTimeMillis()).apply()
+            verified
+        } catch (e: java.io.IOException) {
+            throw java.io.IOException("Connect to the internet to verify the original publisher file on this phone.", e)
         } finally { connection.disconnect() }
     }
 
@@ -152,20 +208,23 @@ class OpenShelfBackend(
         return digest.digest().joinToString("") { "%02x".format(it) }.equals(expected,true)
     }
 
-    suspend fun receive(book: BookOffer, staged: File) = withContext(Dispatchers.IO) {
-        val fresh = resolveShare(BookReference(book.source, book.editionId), book.format)
-        require(fresh.url == book.url && matchesSharingSource(staged, fresh)) { "Incoming file or redistribution rights could not be verified." }
+    suspend fun receive(reference: BookReference, format: String, staged: File): BookOffer = withContext(Dispatchers.IO) {
+        // Resolve from this device's own provider evidence, never the sender's metadata.
+        val fresh = resolveShare(reference, format)
+        require(matchesSharingSource(staged, fresh)) { "Incoming file or redistribution rights could not be verified." }
+        rememberBooks(listOf(fresh))
         lock.withLock {
-            val previous = library.download(book.key)?.let { reconcile(it) }
+            val previous = library.download(fresh.key)?.let { reconcile(it) }
             if (previous?.status == "ready") return@withLock
             check(previous == null || previous.status == "failed") { "This book already has a download." }
-            val dest = File(app.filesDir, "${UUID.randomUUID()}.${book.format}")
-            check(staged.renameTo(dest))
+            val dest = File(app.filesDir, "${UUID.randomUUID()}.${fresh.format}")
+            check(staged.renameTo(dest)) { "Could not save received file." }
             try {
                 library.saveDownload(DownloadRecord(fresh.key, -1L, fresh.title, fresh.format,
                     dest.absolutePath, "ready", dest.length(), dest.length()))
             } catch (e: Exception) { dest.delete(); throw e }
         }
+        fresh
     }
 
     private data class SourceResult(val books: List<BookOffer>, val discoveries: List<BookDiscovery> = emptyList(), val more: Boolean = false)
@@ -180,7 +239,7 @@ class OpenShelfBackend(
     suspend fun search(query: String, mode: SearchMode, force: Boolean = false, onDiscoveries: (List<BookDiscovery>) -> Unit = {}, onBooks: (List<BookOffer>) -> Unit = {}): SearchResult = coroutineScope {
         val term = query.trim()
         require(term.length in 1..150) { "Enter a search between 1 and 150 characters." }
-        val cacheKey = "catalog3:${mode.name}:${term.lowercase(java.util.Locale.ROOT)}"
+        val cacheKey = "catalog6:${mode.name}:${term.lowercase(java.util.Locale.ROOT)}"
         val cached = library.cachedSearch(cacheKey)
         val previous = cached?.let { decode(it.payload) }.orEmpty()
         if (previous.isNotEmpty()) onBooks(previous)
@@ -216,6 +275,8 @@ class OpenShelfBackend(
                     if (source is GutendexCatalog && indexed.isNotEmpty()) failure += " · showing Gutendex offline catalog matches"
                     SourceResult(emptyList())
                 }
+                if (source is OpenStaxCatalog && source.usingFallback && failure == null)
+                    failure = "OpenStax: live catalog unavailable · showing saved publisher listings"
                 val found = result.books.filter(::catalogEntry)
                 rememberBooks(found)
                 onBooks(found)

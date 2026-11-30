@@ -20,7 +20,7 @@ class CatalogRecoveryTest {
         val book = response.books.first { it.editionId == "105" }
         assertEquals("Persuasion", book.title)
         assertEquals("epub", book.format)
-        assertTrue(response.failedSources.single().contains("bundled Gutenberg matches"))
+        assertTrue(response.failedSources.single().contains("Gutendex offline catalog matches"))
         assertEquals(book.key, backend.resolve(BookReference("gutendex", "105")).single().key)
         assertTrue(backend.search("Psychology", SearchMode.CATEGORY).books.isNotEmpty())
         assertTrue(backend.search("zzzzzzzzzzz", SearchMode.TITLE_OR_AUTHOR).books.isEmpty())

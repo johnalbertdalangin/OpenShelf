@@ -87,8 +87,10 @@ class RightsFilteringTest {
         val old = BookOffer("archive", "sample", "Example", "Author", "epub",
             "https://archive.org/download/sample/sample.epub", cc, redistributable = true, sourceSha1 = hash)
         assertFalse(old.canDownload); assertFalse(old.canShare)
-        val gutenberg = localOffers.first { it.source == "gutendex" }
-        assertFalse(gutenberg.canDownload); assertFalse(gutenberg.canShare)
+        val gutenberg = localOffers.first { it.source == "gutendex" && it.editionId == "1342" }
+        assertTrue(gutenberg.canDownload); assertFalse(gutenberg.canShare)
+        assertFalse(gutenberg.copy(rightsEvidence = "").canDownload)
+        assertFalse(gutenberg.copy(editionId = "123456").canDownload)
         val publisher = localOffers.first { it.source == "openstax" && it.editionId == "college-algebra-2e" }
         assertTrue(publisher.canDownload); assertTrue(publisher.canShare)
     }

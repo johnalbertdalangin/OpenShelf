@@ -15,8 +15,8 @@ private const val license = "Project Gutenberg · Public domain in the US"
 val featuredOffers by lazy {
     books.mapIndexed { index, book ->
         val id = ids[index]
-        BookOffer("gutendex", id, book.title, book.author, "epub",
-            "https://www.gutenberg.org/cache/epub/$id/pg$id-images-3.epub", license)
+        reviewedGutenbergOffer(id, book.title, book.author,
+            "https://www.gutenberg.org/cache/epub/$id/pg$id-images-3.epub", true)
     }
 }
 
@@ -31,8 +31,8 @@ private val localEntries = listOf(
 )
 
 private fun classic(id: String, title: String, author: String) =
-    BookOffer("gutendex", id, title, author, "epub",
-        "https://www.gutenberg.org/cache/epub/$id/pg$id-images-3.epub", license)
+    reviewedGutenbergOffer(id, title, author,
+        "https://www.gutenberg.org/cache/epub/$id/pg$id-images-3.epub", true)
 
 internal val localOffers = localEntries.map { it.first } + selectedPublisherOffers()
 private fun selectedPublisherOffers() = listOf(SelectedCatalogs.openStax, SelectedCatalogs.standardEbooks).flatMap { it.allOffers() }
@@ -56,11 +56,9 @@ class ConnectedShelf private constructor(val context: Context) {
     }
     private val archive = ArchiveCatalog()
     val backend = OpenShelfBackend(context, listOf(GutendexCatalog { id, format, url ->
-        if (format == "epub" && URI(url).path.let {
-                it.startsWith("/ebooks/$id.") || it.startsWith("/cache/epub/$id/")
-            }) RightsApproval(license) else null
-    }, archive, SelectedCatalogs.openStax, SelectedCatalogs.standardEbooks),
-        setOf("www.gutenberg.org", "gutenberg.org", "archive.org", "assets.openstax.org"))
+        if (format == "epub" && GutenbergDownload.valid(id, url)) RightsApproval(license) else null
+    }, archive, OpenStaxCatalog(), SelectedCatalogs.standardEbooks),
+        setOf("www.gutenberg.org", "gutenberg.org", "archive.org", "assets.openstax.org", "standardebooks.org"))
     internal val history = SearchHistory(context)
     var records by mutableStateOf(emptyList<DownloadRecord>())
     var error by mutableStateOf("")

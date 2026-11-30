@@ -36,10 +36,17 @@ internal fun searchRelevance(query: String, title: String, author: String): Int 
 }
 
 internal fun <T> rankSearchResults(items: List<T>, query: String,
-    group: (T) -> Int, title: (T) -> String, author: (T) -> String): List<T> =
-    items.map { item -> Triple(item, group(item), searchRelevance(query, title(item), author(item))) }
+    group: (T) -> Int, title: (T) -> String, author: (T) -> String,
+    source: ((T) -> String)? = null): List<T> {
+    val sorted = items.map { item -> Triple(item, group(item), searchRelevance(query, title(item), author(item))) }
         .sortedWith(compareBy<Triple<T, Int, Int>> { it.second }.thenByDescending { it.third })
-        .map { it.first }
+    if (source == null) return sorted.map { it.first }
+    // Only rotate equally relevant results within the same availability/format group.
+    return sorted.groupBy { it.second to it.third }.values.flatMap { tier ->
+        val queues = tier.groupBy { source(it.first) }.values.map { it.iterator() }
+        buildList { while (queues.any { it.hasNext() }) for (queue in queues) if (queue.hasNext()) add(queue.next().first) }
+    }
+}
 
 /** Keep unavailable matches out of the first results, including during incremental loading. */
 internal data class SearchSections<T>(val available: List<T>, val unavailable: List<T>, val unavailableCount: Int)

@@ -45,10 +45,44 @@ public final class CatalogPolicy {
             case "principles-economics-3e": file="principles-economics-3e_-_WEB.pdf"; break;
             case "psychology-2e": file="Psychology2e_WEB.pdf"; break;
             case "calculus-volume-1": file="calculus-volume-1_-_WEB.pdf"; break;
+            case "biology-2e": file="Biology2e-WEB_ICOFkGu.pdf"; break;
+            case "chemistry-2e": file="Chemistry2e-WEB.pdf"; break;
+            case "college-physics-2e": file="College_Physics_2e-WEB_7Zesafu.pdf"; break;
+            case "introduction-sociology-3e": file="introduction-sociology-3e_-_WEB.pdf"; break;
             default: return "";
         }
         return ("https://assets.openstax.org/oscms-prodcms/media/documents/" + file).equals(url)
             ? "https://creativecommons.org/licenses/by-nc-sa/4.0/" : "";
+    }
+
+    // Reviewed original-language editions of older works; not a general US-PD approval.
+    // Ordinary downloads only. No redistribution approval is inferred.
+    public static final String CLASSIC_RIGHTS = "Reviewed classic edition · check local copyright law";
+    public static String reviewedGutenbergUrl(String id) {
+        if (id == null) return "";
+        switch (id) {
+            case "1342": case "345": case "84": case "1661": case "98": case "2701":
+                return "https://www.gutenberg.org/cache/epub/" + id + "/pg" + id + "-images-3.epub";
+            default: return "";
+        }
+    }
+    public static String standardEbookUrl(String id) {
+        if (id == null) return "";
+        switch (id) {
+            case "jane-austen/pride-and-prejudice":
+            case "jane-austen/emma":
+                return "https://standardebooks.org/ebooks/" + id + "/downloads/" + id.replace('/', '_') + ".epub?source=download";
+            default: return "";
+        }
+    }
+    public static final String OPENSTAX_PERSONAL = "Publisher-provided free PDF · redistribution not verified";
+    public static boolean openStaxPublicPdf(String id, String url) {
+        if (id == null || !id.matches("[a-z0-9-]{1,80}") ||
+            !trustedUrl(url, java.util.Collections.singleton("assets.openstax.org"))) return false;
+        URI u = URI.create(url);
+        String path = u.getPath();
+        return u.getRawQuery() == null && u.getRawFragment() == null && path != null &&
+            path.matches("/oscms-prodcms/media/documents/[A-Za-z0-9_. -]+[.]pdf") && !path.contains("..");
     }
 
     public static boolean activeSource(String source) {
@@ -64,7 +98,8 @@ public final class CatalogPolicy {
         }
         if ("openstax".equals(source)) {
             String license = openStaxLicense(id, format, url);
-            return "openstax-reviewed-v1".equals(evidence) && !license.isEmpty() && license.equals(rights);
+            return ("openstax-reviewed-v1".equals(evidence) && !license.isEmpty() && license.equals(rights)) ||
+                ("openstax-publisher-pdf-v1".equals(evidence) && "pdf".equals(format) && OPENSTAX_PERSONAL.equals(rights) && openStaxPublicPdf(id,url));
         }
         if ("archive".equals(source)) {
             if (!("archive-public-file-v1".equals(evidence) || "archive-license-v1".equals(evidence)) ||
@@ -81,14 +116,23 @@ public final class CatalogPolicy {
             return "google-public-domain-PH-v1".equals(evidence) && "Public domain in PH · Google Books".equals(rights) &&
                 id.matches("[A-Za-z0-9_-]{1,100}") && trustedUrl(url, new java.util.HashSet<>(java.util.Arrays.asList("books.google.com", "books.googleusercontent.com")));
         }
-        // The bundled and Gutendex metadata only establish US copyright status.
+        if ("gutendex".equals(source)) {
+            return "epub".equals(format) && "gutenberg-reviewed-classic-v1".equals(evidence) &&
+                CLASSIC_RIGHTS.equals(rights) && !reviewedGutenbergUrl(id).isEmpty() && reviewedGutenbergUrl(id).equals(url);
+        }
+        if ("standardebooks".equals(source)) {
+            return "epub".equals(format) && "standardebooks-reviewed-classic-v1".equals(evidence) &&
+                CLASSIC_RIGHTS.equals(rights) && !standardEbookUrl(id).isEmpty() && standardEbookUrl(id).equals(url);
+        }
+        // Other Gutenberg metadata only establishes US copyright status.
         return false;
     }
 
     public static boolean canShare(String source, String id, String format, String url, String rights, String evidence, String sha1) {
         if (!canDownload(source,id,format,url,rights,evidence,sha1)) return false;
         // Publisher files are compared independently against the official PDF on both devices.
-        if ("greenteapress".equals(source) || "openstax".equals(source)) return true;
+        if ("greenteapress".equals(source)) return true;
+        if ("openstax".equals(source)) return "openstax-reviewed-v1".equals(evidence) && !openStaxLicense(id,format,url).isEmpty();
         // Archive copies need an independent source digest, not a sender-supplied digest.
         return "archive".equals(source) && "archive-license-v1".equals(evidence) && grantsCopy(rights) && sha1 != null && sha1.matches("[0-9a-fA-F]{40}");
     }

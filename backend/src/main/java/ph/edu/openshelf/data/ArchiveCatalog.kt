@@ -14,7 +14,7 @@ internal suspend fun catalogJson(url: String, headers: Map<String, String> = emp
     return catalogRetry(retry) { catalogJsonOnce(url, headers) }
 }
 
-private suspend fun catalogJsonOnce(url: String, headers: Map<String, String>): JSONObject = withContext(Dispatchers.IO) {
+private suspend fun catalogJsonOnce(url: String, headers: Map<String, String>, redirects: Int = 0): JSONObject = withContext(Dispatchers.IO) {
         val client = URL(url).openConnection() as HttpsURLConnection
         client.setRequestProperty("Accept", "application/json")
         client.setRequestProperty("User-Agent", "OpenShelf/1.9.2 (Android)")
@@ -24,6 +24,12 @@ private suspend fun catalogJsonOnce(url: String, headers: Map<String, String>): 
         client.instanceFollowRedirects = false
         try {
             val status = client.responseCode
+            if (status in 300..399 && client.url.host == "openstax.org" && redirects < 3) {
+                val location = client.getHeaderField("Location") ?: throw CatalogHttpError(status)
+                val target = URL(client.url, location).toString()
+                if (!isTrustedUrl(target, setOf("openstax.org")) || !URL(target).path.startsWith("/apps/cms/api/")) throw CatalogHttpError(status)
+                return@withContext catalogJsonOnce(target, headers, redirects + 1)
+            }
             if (status != 200) {
                 val quota = if (status == 403 && client.url.host == "www.googleapis.com") {
                     client.errorStream?.bufferedReader()?.use {
